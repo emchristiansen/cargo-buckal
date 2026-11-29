@@ -44,6 +44,14 @@ use super::emit::{
 /// target. So none of its rules is emitted, and no rule gets an edge to it: only
 /// a rule that is itself built nowhere could have one (Fable N20).
 pub(super) fn is_proc_macro_built_nowhere(node: &BuckalNode, ctx: &BuckalContext) -> bool {
+    is_proc_macro_without_main_rules(node, ctx) && node.platform_features.wasm_variants.is_empty()
+}
+
+/// Whether `node` is a proc-macro package that no configured platform builds in
+/// the workspace's own resolution: none of its main rules is emitted, as for
+/// [`is_proc_macro_built_nowhere`], though a native graph may build it as a
+/// variant (`crate::native`), whose rules are emitted.
+pub(super) fn is_proc_macro_without_main_rules(node: &BuckalNode, ctx: &BuckalContext) -> bool {
     !ctx.repo_config.feature_platforms.is_empty()
         && node.platform_features.is_empty()
         && !ctx.is_workspace_member(&node.package_id)
@@ -196,6 +204,19 @@ fn buckify_dep_node_targets(node: &BuckalNode, ctx: &BuckalContext) -> Vec<Rule>
 
     let cargo_manifest = emit_cargo_manifest(node, ctx);
     buck_rules.push(Rule::CargoManifest(cargo_manifest));
+
+    // A proc-macro only a native graph builds: its variants alone.
+    if is_proc_macro_without_main_rules(node, ctx) {
+        buck_rules.extend(wasm_variant_rules(
+            node,
+            lib_target,
+            &node.name,
+            &manifest_dir,
+            ctx,
+        ));
+        apply_fixups(&mut buck_rules, node, ctx);
+        return buck_rules;
+    }
 
     let rust_library = emit_rust_library(node, lib_target, &manifest_dir, &node.name, ctx);
 
@@ -3388,5 +3409,38 @@ mod tests {
                 .iter()
                 .any(|rule| matches!(rule, Rule::RustLibrary(r) if r.name == "foo-wasm-foo"))
         );
+    }
+
+    #[test]
+    fn test_a_proc_macro_only_a_native_graph_builds_gets_its_variant_alone() {
+        use crate::platform_features::WasmVariant;
+        // A proc-macro no configured platform builds in the workspace resolution,
+        // which a native graph builds: only its variant is emitted, and none of
+        // its main rules (whose exec dependency no platform would resolve).
+        let mut node = registry_dep_node();
+        node.targets[0].kind = vec![TargetKind::ProcMacro];
+        node.platform_features.wasm_variants.insert(
+            "native.app".to_owned(),
+            WasmVariant {
+                platform: "linux-x86_64".to_owned(),
+                ..Default::default()
+            },
+        );
+        let mut ctx = test_ctx();
+        ctx.repo_config.feature_platforms.insert(
+            "linux-x86_64".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+        );
+        ctx.workspace_members = Some(Default::default());
+        assert!(!is_proc_macro_built_nowhere(&node, &ctx));
+        let rules = buckify_dep_node(&node, &ctx);
+        let libraries: Vec<&str> = rules
+            .iter()
+            .filter_map(|rule| match rule {
+                Rule::RustLibrary(r) => Some(r.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(libraries, ["dep-native-app"]);
     }
 }

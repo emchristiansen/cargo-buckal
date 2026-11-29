@@ -326,6 +326,8 @@ pub struct PackageGraphHostLib {
     pub features: BTreeSet<String>,
     pub normal: BTreeSet<String>,
     pub build: BTreeSet<String>,
+    /// The profile Cargo resolved for the library's host unit.
+    pub profile: Option<UnitProfile>,
 }
 
 /// The target-context libraries of `cargo build -p <package> --target <triple>
@@ -382,6 +384,7 @@ pub fn resolve_package_graph_with_host(
                     features: features.clone(),
                     normal: deps.role(EdgeRole::Normal).clone(),
                     build: deps.role(EdgeRole::Build).clone(),
+                    profile: parsed.host.profiles.get(id).cloned(),
                 },
             )
         })

@@ -505,19 +505,18 @@ impl BuckalContext {
                 .iter()
                 .map(|id| (packages_map[id].name.to_string(), id.clone()))
                 .collect();
-            let crate::native::NativeModules { variants, host } =
-                crate::native::resolve_native_modules(
-                    &native.packages,
-                    triple,
-                    &platform,
-                    manifest_path.as_deref(),
-                    &packages_map,
-                    &members,
-                )
-                .unwrap_or_else(|error| {
-                    buckal_error!(format!("{error:#}"));
-                    std::process::exit(1);
-                });
+            let variants = crate::native::resolve_native_modules(
+                &native.packages,
+                triple,
+                &platform,
+                manifest_path.as_deref(),
+                &packages_map,
+                &members,
+            )
+            .unwrap_or_else(|error| {
+                buckal_error!(format!("{error:#}"));
+                std::process::exit(1);
+            });
             for (id, by_module) in variants {
                 let Some(&idx) = resolve.index_map.get(&id) else {
                     let modules = by_module.keys().cloned().collect::<Vec<_>>().join("`, `");
@@ -536,42 +535,6 @@ impl BuckalContext {
                         ));
                         std::process::exit(1);
                     }
-                }
-            }
-            // A host-context library that no other build compiles (a proc-macro only
-            // a native graph uses, and what only it uses) is built on the execution
-            // platform as that graph resolves it.
-            let built_nowhere: Vec<_> = host
-                .keys()
-                .filter(|id| {
-                    resolve
-                        .index_map
-                        .get(*id)
-                        .is_some_and(|&idx| resolve.dag[idx].platform_features.is_empty())
-                })
-                .cloned()
-                .collect();
-            if !built_nowhere.is_empty() {
-                let Some(execution) = repo_config.platforms.execution.clone() else {
-                    buckal_error!(format!(
-                        "`[native] packages`: their graphs compile `{}` for the host alone, which needs `[platforms] execution`",
-                        built_nowhere[0]
-                    ));
-                    std::process::exit(1);
-                };
-                for id in built_nowhere {
-                    let lib = &host[&id];
-                    let on = |set: &std::collections::BTreeSet<String>| {
-                        std::collections::BTreeMap::from([(execution.clone(), set.clone())])
-                    };
-                    let idx = resolve.index_map[&id];
-                    let features = &mut resolve.dag[idx].platform_features;
-                    features.features = on(&lib.features);
-                    features.deps.normal = on(&lib.normal);
-                    if !lib.build.is_empty() {
-                        features.deps.build = on(&lib.build);
-                    }
-                    features.host_context = true;
                 }
             }
         }

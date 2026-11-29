@@ -17,6 +17,14 @@
 //! rule: there is no `configured_alias`, since the triple is the one the default
 //! target platform builds for.
 //!
+//! The graph's host-context libraries (build dependencies, proc-macros and what
+//! they use) get the same variants: the triple is the host's, so one variant per
+//! library serves both contexts, with the union of the two contexts' features
+//! and dependencies (features are additive), and every dependency of a variant
+//! rule, a host-context one too, is the dependency's variant. A proc-macro only
+//! such a graph uses, which no other build compiles, then has its variant and no
+//! other rules.
+//!
 //! The variants are kept among a node's `wasm_variants` under the module key
 //! `native.<package>` ([`native_module_key`]); [`native_package`] recognises such a
 //! key, and the rule names drop the `native.` prefix.
@@ -143,18 +151,6 @@ pub fn declared_native_features(
     Ok(features)
 }
 
-/// What [`resolve_native_modules`] resolves: the variants, and the host-context
-/// libraries of every graph (proc-macros and what they use), merged by package.
-#[derive(Debug, Default)]
-pub struct NativeModules {
-    /// The `<lib>-native-<package>` variants, by package and module key.
-    pub variants: HashMap<PackageId, BTreeMap<String, WasmVariant>>,
-    /// The graphs' host-context libraries. A proc-macro that only such a graph
-    /// uses is built nowhere else, so it takes this resolution on the execution
-    /// platform; without it, it gets no rules and its users no edge to it.
-    pub host: HashMap<PackageId, PackageGraphHostLib>,
-}
-
 /// The `<lib>-native-<package>` variants of every package in `modules` (package
 /// names), by package and module key ([`native_module_key`]): each package's own
 /// graph for `triple`, whose `feature_platforms` name is `platform`.
@@ -165,9 +161,8 @@ pub fn resolve_native_modules(
     manifest_path: Option<&str>,
     packages: &HashMap<PackageId, Package>,
     members: &BTreeMap<String, PackageId>,
-) -> Result<NativeModules> {
+) -> Result<HashMap<PackageId, BTreeMap<String, WasmVariant>>> {
     let mut variants: HashMap<PackageId, BTreeMap<String, WasmVariant>> = HashMap::new();
-    let mut host: HashMap<PackageId, PackageGraphHostLib> = HashMap::new();
     let mut seen = BTreeSet::new();
     for module in modules {
         if !seen.insert(module) {
@@ -188,16 +183,7 @@ pub fn resolve_native_modules(
             &declaration.profile,
             triple,
         )?;
-        for (pkg, lib) in host_libs {
-            let merged = host.entry(pkg).or_insert_with(|| PackageGraphHostLib {
-                features: Default::default(),
-                normal: Default::default(),
-                build: Default::default(),
-            });
-            merged.features.extend(lib.features);
-            merged.normal.extend(lib.normal);
-            merged.build.extend(lib.build);
-        }
+
         if !graph.contains_key(id) {
             bail!(
                 "`[native] packages`: `{module}`'s own graph does not compile its library for {triple}"
@@ -224,8 +210,48 @@ pub fn resolve_native_modules(
                 },
             );
         }
+        for (pkg, lib) in host_libs {
+            merge_host_lib(&mut variants, pkg, &key, lib, platform)?;
+        }
     }
-    Ok(NativeModules { variants, host })
+    Ok(variants)
+}
+
+/// Add a host-context library of `key`'s graph to its variants: into the target
+/// variant's features and dependencies where the graph also builds it for the
+/// target, or as a variant of its own, with its host unit's profile flags.
+fn merge_host_lib(
+    variants: &mut HashMap<PackageId, BTreeMap<String, WasmVariant>>,
+    pkg: PackageId,
+    key: &str,
+    lib: PackageGraphHostLib,
+    platform: &str,
+) -> Result<()> {
+    let by_module = variants.entry(pkg.clone()).or_default();
+    if let Some(variant) = by_module.get_mut(key) {
+        variant.features.extend(lib.features);
+        variant.normal.extend(lib.normal);
+        variant.build.extend(lib.build);
+        return Ok(());
+    }
+    let profile = lib
+        .profile
+        .with_context(|| format!("`[native] packages`: `{key}`: Cargo's unit graph gives the host unit of `{pkg}` no profile"))?;
+    let (rustc_flags, _) = profile_flags(&profile)
+        .with_context(|| format!("`[native] packages`: `{key}`: `{pkg}`"))?;
+    by_module.insert(
+        key.to_owned(),
+        WasmVariant {
+            platform: platform.to_owned(),
+            features: lib.features,
+            normal: lib.normal,
+            build: lib.build,
+            rustc_flags,
+            root: false,
+            bin: None,
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]

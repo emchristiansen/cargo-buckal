@@ -444,7 +444,10 @@ fn dep_label(
     if let Some(module) = &node.platform_features.wasm_rules {
         // A wasm module's own graph: its target dependencies are that module's
         // variants; build dependencies and proc-macros are host compilations.
-        if !is_host_context(node, kind)
+        // A native module's graph is the host's triple, so its host-context
+        // libraries are variants of the same graph (`crate::native`).
+        let native = crate::native::native_package(module).is_some();
+        if (native || !is_host_context(node, kind))
             && dep_node
                 .platform_features
                 .wasm_variants
