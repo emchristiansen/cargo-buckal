@@ -470,6 +470,63 @@ impl BuckalContext {
             }
         }
 
+        if !repo_config.native.is_empty() {
+            let native = &repo_config.native;
+            let Some(triple) = native.triple.as_deref() else {
+                buckal_error!(
+                    "`[native] triple` is required: the target triple its binaries are built for"
+                );
+                std::process::exit(1);
+            };
+            let Some(platform) = repo_config
+                .feature_platforms
+                .iter()
+                .find_map(|(name, configured)| (configured == triple).then_some(name.clone()))
+            else {
+                buckal_error!(format!(
+                    "`[native]` needs a `feature_platforms` entry for {triple}"
+                ));
+                std::process::exit(1);
+            };
+            let members: std::collections::BTreeMap<String, PackageId> = cargo_metadata
+                .workspace_members
+                .iter()
+                .map(|id| (packages_map[id].name.to_string(), id.clone()))
+                .collect();
+            let variants = crate::native::resolve_native_modules(
+                &native.packages,
+                triple,
+                &platform,
+                manifest_path.as_deref(),
+                &packages_map,
+                &members,
+            )
+            .unwrap_or_else(|error| {
+                buckal_error!(format!("{error:#}"));
+                std::process::exit(1);
+            });
+            for (id, by_module) in variants {
+                let Some(&idx) = resolve.index_map.get(&id) else {
+                    let modules = by_module.keys().cloned().collect::<Vec<_>>().join("`, `");
+                    buckal_error!(format!(
+                        "`[native] packages`: `{modules}`'s own graph compiles `{id}`, which the workspace's resolve does not contain"
+                    ));
+                    std::process::exit(1);
+                };
+                let variants = &mut resolve.dag[idx].platform_features.wasm_variants;
+                for (key, variant) in by_module {
+                    // A wasm module key spelled like a native one (a wasm package named
+                    // `native` with variants).
+                    if variants.insert(key.clone(), variant).is_some() {
+                        buckal_error!(format!(
+                            "`[native] packages`: the native module `{key}` has the key of a `[wasm] packages` module variant; rename that package"
+                        ));
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+
         let inputs = resolve_workspace_inputs(
             &mut repo_config,
             &resolve,

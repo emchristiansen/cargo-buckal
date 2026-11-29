@@ -1044,7 +1044,36 @@ fn wasm_variant_rules(
         if let Some(Rule::RustLibrary(library)) = variant.first_mut() {
             library.rustc_flags.extend(wasm.rustc_flags.iter().cloned());
         }
-        if wasm.root
+        if crate::native::native_package(module).is_some() {
+            // A native module (`[native]`): the package's binary `bin` compiled with
+            // this graph's dependencies, its own library as this variant, its build
+            // script's variant, and the profile's flags with the link-time ones. The
+            // default target platform builds it; it needs no alias.
+            if wasm.root
+                && let Some(bin) = &wasm.bin
+                && let Some(bin_target) = node
+                    .targets
+                    .iter()
+                    .find(|t| t.name == bin.name && t.kind.contains(&TargetKind::Bin))
+            {
+                let binary_name = wasm_variant_name(&bin.name, module);
+                let mut binary =
+                    emit_rust_binary(&bin_node, bin_target, manifest_dir, &binary_name, ctx);
+                if let Some(build_target) = node
+                    .targets
+                    .iter()
+                    .find(|t| t.kind.contains(&TargetKind::CustomBuild))
+                {
+                    patch_with_buildscript(
+                        &mut binary,
+                        &wasm_variant_build_target(build_target, module),
+                    );
+                }
+                binary.rustc_flags.extend(bin.rustc_flags.iter().cloned());
+                binary.deps_mut().insert(format!(":{name}"));
+                variant.push(Rule::RustBinary(binary));
+            }
+        } else if wasm.root
             && let Some(platform) = &ctx.repo_config.wasm.platform
             && let Some(bin) = &wasm.bin
         {
@@ -3292,5 +3321,72 @@ mod tests {
         let rules = buckify_dep_node(&node, &ctx);
         assert_eq!(rules.len(), 1);
         assert!(matches!(&rules[0], Rule::PackageMacro(_)));
+    }
+
+    /// A node with `wasm_variants` entry `key` for the graph root `foo`, whose
+    /// module is its binary `foo-app`, and the variant's rules.
+    fn root_module_rules(key: &str, wasm_platform: Option<&str>) -> Vec<Rule> {
+        use crate::platform_features::{WasmBin, WasmVariant};
+        let lib = mock_target("foo", TargetKind::Lib);
+        let bin = mock_target("foo-app", TargetKind::Bin);
+        let mut node = mock_node("foo", vec![lib.clone(), bin]);
+        node.platform_features.wasm_variants.insert(
+            key.to_owned(),
+            WasmVariant {
+                platform: "linux-x86_64".to_owned(),
+                root: true,
+                bin: Some(WasmBin {
+                    name: "foo-app".to_owned(),
+                    rustc_flags: vec!["-Clto=thin".to_owned()],
+                }),
+                ..Default::default()
+            },
+        );
+        let mut ctx = test_ctx();
+        ctx.repo_config.wasm.platform = wasm_platform.map(str::to_owned);
+        wasm_variant_rules(
+            &node,
+            &lib,
+            "foo",
+            &Utf8PathBuf::from("/nonexistent-buckal-test-package"),
+            &ctx,
+        )
+    }
+
+    #[test]
+    fn test_a_native_module_is_its_binary_with_the_graph_library_and_no_alias() {
+        let rules = root_module_rules("native.foo", None);
+        let names: Vec<&str> = rules
+            .iter()
+            .map(|rule| match rule {
+                Rule::RustLibrary(r) => r.name.as_str(),
+                Rule::RustBinary(r) => r.name.as_str(),
+                Rule::ConfiguredAlias(r) => r.name.as_str(),
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(names, ["foo-native-foo", "foo-app-native-foo"]);
+        let Some(Rule::RustBinary(binary)) = rules.get(1) else {
+            panic!("the module is a rust_binary: {names:?}");
+        };
+        assert!(binary.deps.contains(":foo-native-foo"));
+        assert!(binary.rustc_flags.contains(&"-Clto=thin".to_owned()));
+    }
+
+    #[test]
+    fn test_a_wasm_binary_module_keeps_its_wasm_names_and_alias() {
+        let rules = root_module_rules("foo", Some("root//platforms:wasm32"));
+        let alias = rules.iter().find_map(|rule| match rule {
+            Rule::ConfiguredAlias(a) => Some(a),
+            _ => None,
+        });
+        let alias = alias.expect("a wasm binary module gets its alias");
+        assert_eq!(alias.name, "bin-wasm-wasm32");
+        assert_eq!(alias.actual, ":foo-app-wasm-foo");
+        assert!(
+            rules
+                .iter()
+                .any(|rule| matches!(rule, Rule::RustLibrary(r) if r.name == "foo-wasm-foo"))
+        );
     }
 }

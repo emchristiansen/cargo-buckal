@@ -262,9 +262,14 @@ pub(super) fn host_variant_name(name: &str) -> String {
     format!("{name}-host")
 }
 
-/// The name (or label) of the variant of the rule `name` in `module`'s graph.
+/// The name (or label) of the variant of the rule `name` in `module`'s graph:
+/// `<name>-wasm-<module>`, or `<name>-native-<package>` for a native module
+/// (`native.<package>`, [`crate::native`]).
 pub(super) fn wasm_variant_name(name: &str, module: &str) -> String {
-    format!("{name}-wasm-{module}")
+    match crate::native::native_package(module) {
+        Some(package) => format!("{name}-native-{package}"),
+        None => format!("{name}-wasm-{module}"),
+    }
 }
 
 /// The name (or label) of the test variant of the rule `name`.
