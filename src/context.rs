@@ -123,10 +123,11 @@ impl BuckalContext {
         };
         // Packages that only the tests' features enable are part of the resolve.
         let mut cargo_metadata = metadata(&repo_config.test_features);
-        // So are the edges and packages only a wasm module's declared features
-        // enable: its own graph has them, and its variants depend on them.
-        if !repo_config.wasm.is_empty() {
-            let module_features = declared_module_features(
+        // So are the edges and packages only a wasm module's or a native binary's
+        // declared features enable: its own graph has them, and its variants depend
+        // on them.
+        if !repo_config.wasm.is_empty() || !repo_config.native.is_empty() {
+            let mut module_features = declared_module_features(
                 &repo_config.wasm.packages,
                 &repo_config.wasm.test_packages,
                 &cargo_metadata.packages,
@@ -136,6 +137,17 @@ impl BuckalContext {
                 buckal_error!(format!("{error:#}"));
                 std::process::exit(1);
             });
+            module_features.extend(
+                crate::native::declared_native_features(
+                    &repo_config.native.packages,
+                    &cargo_metadata.packages,
+                    &cargo_metadata.workspace_members,
+                )
+                .unwrap_or_else(|error| {
+                    buckal_error!(format!("{error:#}"));
+                    std::process::exit(1);
+                }),
+            );
             if !module_features.is_empty() {
                 let mut features = repo_config.test_features.clone();
                 features.extend(module_features);

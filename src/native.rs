@@ -110,6 +110,37 @@ pub fn native_declaration(package: &Package) -> Result<Option<NativeDeclaration>
     }))
 }
 
+/// The features the packages in `modules` declare, as `<package>/<feature>`: what
+/// `cargo metadata` needs for the workspace's resolve to contain every edge and
+/// package of their own graphs (a dependency only their features enable, such as
+/// axum's `axum-macros` under its `macros`, is otherwise no edge of the resolve,
+/// and its variants would not depend on it). A package that is no member, or
+/// declares nothing, is left to [`resolve_native_modules`] to refuse.
+pub fn declared_native_features(
+    modules: &[String],
+    packages: &[Package],
+    members: &[PackageId],
+) -> Result<Vec<String>> {
+    let mut features = Vec::new();
+    for module in modules {
+        let Some(package) = packages
+            .iter()
+            .find(|p| p.name.as_str() == module && members.contains(&p.id))
+        else {
+            continue;
+        };
+        if let Some(declaration) = native_declaration(package)? {
+            features.extend(
+                declaration
+                    .features
+                    .iter()
+                    .map(|feature| format!("{module}/{feature}")),
+            );
+        }
+    }
+    Ok(features)
+}
+
 /// The `<lib>-native-<package>` variants of every package in `modules` (package
 /// names), by package and module key ([`native_module_key`]): each package's own
 /// graph for `triple`, whose `feature_platforms` name is `platform`.
