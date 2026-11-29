@@ -123,10 +123,11 @@ impl BuckalContext {
         };
         // Packages that only the tests' features enable are part of the resolve.
         let mut cargo_metadata = metadata(&repo_config.test_features);
-        // So are the edges and packages only a wasm module's declared features
-        // enable: its own graph has them, and its variants depend on them.
-        if !repo_config.wasm.is_empty() {
-            let module_features = declared_module_features(
+        // So are the edges and packages only a wasm module's or a native binary's
+        // declared features enable: its own graph has them, and its variants depend
+        // on them.
+        if !repo_config.wasm.is_empty() || !repo_config.native.is_empty() {
+            let mut module_features = declared_module_features(
                 &repo_config.wasm.packages,
                 &repo_config.wasm.test_packages,
                 &cargo_metadata.packages,
@@ -136,6 +137,17 @@ impl BuckalContext {
                 buckal_error!(format!("{error:#}"));
                 std::process::exit(1);
             });
+            module_features.extend(
+                crate::native::declared_native_features(
+                    &repo_config.native.packages,
+                    &cargo_metadata.packages,
+                    &cargo_metadata.workspace_members,
+                )
+                .unwrap_or_else(|error| {
+                    buckal_error!(format!("{error:#}"));
+                    std::process::exit(1);
+                }),
+            );
             if !module_features.is_empty() {
                 let mut features = repo_config.test_features.clone();
                 features.extend(module_features);
@@ -466,6 +478,69 @@ impl BuckalContext {
                 });
                 if !declared.is_empty() {
                     declared_test_env.insert(id.clone(), declared);
+                }
+            }
+        }
+
+        if !repo_config.native.is_empty() {
+            let native = &repo_config.native;
+            let Some(triple) = native.triple.as_deref() else {
+                buckal_error!(
+                    "`[native] triple` is required: the target triple its binaries are built for"
+                );
+                std::process::exit(1);
+            };
+            let Some(platform) = repo_config
+                .feature_platforms
+                .iter()
+                .find_map(|(name, configured)| (configured == triple).then_some(name.clone()))
+            else {
+                buckal_error!(format!(
+                    "`[native]` needs a `feature_platforms` entry for {triple}"
+                ));
+                std::process::exit(1);
+            };
+            // A native graph's host-context libraries join its variants, which holds
+            // only when the graph's triple is the host's (crate::native).
+            let host = crate::native::host_triple(&repo_config).unwrap_or_else(|error| {
+                buckal_error!(format!("{error:#}"));
+                std::process::exit(1);
+            });
+            if host != triple {
+                buckal_error!(format!(
+                    "`[native] triple` is {triple}, but the host builds {host}: a native graph's host libraries share its variants, so the triple must be the host's"
+                ));
+                std::process::exit(1);
+            }
+            let members: std::collections::BTreeMap<String, PackageId> = cargo_metadata
+                .workspace_members
+                .iter()
+                .map(|id| (packages_map[id].name.to_string(), id.clone()))
+                .collect();
+            let variants = crate::native::resolve_native_modules(
+                &native.packages,
+                triple,
+                &platform,
+                manifest_path.as_deref(),
+                &packages_map,
+                &members,
+            )
+            .unwrap_or_else(|error| {
+                buckal_error!(format!("{error:#}"));
+                std::process::exit(1);
+            });
+            for (id, by_module) in variants {
+                let Some(&idx) = resolve.index_map.get(&id) else {
+                    let modules = by_module.keys().cloned().collect::<Vec<_>>().join("`, `");
+                    buckal_error!(format!(
+                        "`[native] packages`: `{modules}`'s own graph compiles `{id}`, which the workspace's resolve does not contain"
+                    ));
+                    std::process::exit(1);
+                };
+                let variants = &mut resolve.dag[idx].platform_features.wasm_variants;
+                for (key, variant) in by_module {
+                    // No wasm key starts with `native:` (crate::native::NATIVE_KEY_PREFIX).
+                    variants.insert(key, variant);
                 }
             }
         }

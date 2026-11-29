@@ -319,6 +319,17 @@ pub struct PackageGraphLib {
     pub profile: UnitProfile,
 }
 
+/// A host-context library of a package's own graph (a build dependency, a
+/// proc-macro or what one uses): its features and dependencies there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageGraphHostLib {
+    pub features: BTreeSet<String>,
+    pub normal: BTreeSet<String>,
+    pub build: BTreeSet<String>,
+    /// The profile Cargo resolved for the library's host unit.
+    pub profile: Option<UnitProfile>,
+}
+
 /// The target-context libraries of `cargo build -p <package> --target <triple>
 /// --features <features> --profile <profile>`, by package.
 pub fn resolve_package_graph(
@@ -329,6 +340,29 @@ pub fn resolve_package_graph(
     profile: &str,
     triple: &str,
 ) -> Result<HashMap<PackageId, PackageGraphLib>> {
+    Ok(resolve_package_graph_with_host(
+        manifest_path,
+        packages,
+        package,
+        features,
+        profile,
+        triple,
+    )?
+    .0)
+}
+
+/// [`resolve_package_graph`], with the graph's host-context libraries by package.
+pub fn resolve_package_graph_with_host(
+    manifest_path: Option<&str>,
+    packages: &HashMap<PackageId, Package>,
+    package: &str,
+    features: &[String],
+    profile: &str,
+    triple: &str,
+) -> Result<(
+    HashMap<PackageId, PackageGraphLib>,
+    HashMap<PackageId, PackageGraphHostLib>,
+)> {
     let output = run_unit_graph(
         manifest_path,
         triple,
@@ -337,6 +371,24 @@ pub fn resolve_package_graph(
     .with_context(|| format!("failed to resolve `{package}`'s own graph for `{triple}`"))?;
     let parsed = parse_unit_graph(&output, packages)
         .with_context(|| format!("failed to read Cargo's unit graph of `{package}`"))?;
+    let host = parsed
+        .host
+        .features
+        .iter()
+        .filter(|(id, _)| parsed.host.libs.contains(*id))
+        .map(|(id, features)| {
+            let deps = parsed.host.deps.get(id).cloned().unwrap_or_default();
+            (
+                id.clone(),
+                PackageGraphHostLib {
+                    features: features.clone(),
+                    normal: deps.role(EdgeRole::Normal).clone(),
+                    build: deps.role(EdgeRole::Build).clone(),
+                    profile: parsed.host.profiles.get(id).cloned(),
+                },
+            )
+        })
+        .collect();
     let target = parsed.target;
     target
         .features
@@ -359,7 +411,8 @@ pub fn resolve_package_graph(
                 },
             ))
         })
-        .collect()
+        .collect::<Result<HashMap<_, _>>>()
+        .map(|target| (target, host))
 }
 
 /// The target-context libraries of `cargo test -p <package> --lib --no-run --target

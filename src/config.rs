@@ -207,6 +207,9 @@ pub struct RepoConfig {
     /// `[wasm]`: wasm32 modules built from their own Cargo graph.
     #[serde(skip_serializing_if = "WasmConfig::is_empty")]
     pub wasm: WasmConfig,
+    /// `[native]`: native binaries built from their own Cargo graph.
+    #[serde(skip_serializing_if = "NativeConfig::is_empty")]
+    pub native: NativeConfig,
     /// `[package_macro]`: one call of a repository macro in each package BUCK
     /// file generation writes, first-party, third-party or both, and in the
     /// generated `platforms/BUCK` beside the first-party ones; not in the
@@ -491,6 +494,28 @@ impl WasmConfig {
     }
 }
 
+/// `[native]` of `buckal.toml`: the first-party packages whose
+/// `[package.metadata.buck2.native]` (`bin`, `features`, `profile`) generation
+/// builds from their own Cargo graph (`cargo build -p <package> --target <triple>
+/// --features <features>`) for `triple`, which a `feature_platforms` entry names.
+/// Every library of the graph gets a `<lib>-native-<package>` variant, and the
+/// package's binary `bin` becomes `<bin>-native-<package>`. See `crate::native`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NativeConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+    /// The target triple the binaries are built for, e.g. `x86_64-unknown-linux-gnu`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triple: Option<String>,
+}
+
+impl NativeConfig {
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_empty() && self.triple.is_none()
+    }
+}
+
 /// `[platforms]` of `buckal.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -573,6 +598,7 @@ impl Default for RepoConfig {
             test_features: Vec::new(),
             platforms: PlatformsConfig::default(),
             wasm: WasmConfig::default(),
+            native: NativeConfig::default(),
             package_macro: PackageMacroConfig::default(),
         }
     }
@@ -973,6 +999,21 @@ mod tests {
         let config = RepoConfig::parse("[wasm]\npackages = [\"m\"]\n").expect("parses");
         assert_eq!(config.wasm.triple(), crate::wasm::WASM_TRIPLE);
         assert!(config.wasm.witnessed.is_empty());
+    }
+
+    #[test]
+    fn test_native_modules_name_their_packages_and_triple() {
+        let config = RepoConfig::parse(
+            "[native]\npackages = [\"app\"]\ntriple = \"x86_64-unknown-linux-gnu\"\n",
+        )
+        .expect("parses");
+        assert_eq!(config.native.packages, vec!["app".to_owned()]);
+        assert_eq!(
+            config.native.triple.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert!(!config.native.is_empty());
+        assert!(RepoConfig::parse("[native]\nbogus = 1\n").is_err());
     }
 
     #[test]

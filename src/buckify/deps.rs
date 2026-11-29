@@ -262,9 +262,29 @@ pub(super) fn host_variant_name(name: &str) -> String {
     format!("{name}-host")
 }
 
-/// The name (or label) of the variant of the rule `name` in `module`'s graph.
+/// Whether `node` is a native graph's variant rule (`crate::native`) and
+/// `dep_node` has a variant in that graph, which `dep_label` then names.
+fn native_variant_dep(node: &BuckalNode, dep_node: &BuckalNode) -> bool {
+    node.platform_features
+        .wasm_rules
+        .as_deref()
+        .is_some_and(|module| {
+            crate::native::native_package(module).is_some()
+                && dep_node
+                    .platform_features
+                    .wasm_variants
+                    .contains_key(module)
+        })
+}
+
+/// The name (or label) of the variant of the rule `name` in `module`'s graph:
+/// `<name>-wasm-<module>`, or `<name>-native-<package>` for a native module
+/// (`native:<package>`, [`crate::native`]).
 pub(super) fn wasm_variant_name(name: &str, module: &str) -> String {
-    format!("{name}-wasm-{module}")
+    match crate::native::native_package(module) {
+        Some(package) => format!("{name}-native-{package}"),
+        None => format!("{name}-wasm-{module}"),
+    }
 }
 
 /// The name (or label) of the test variant of the rule `name`.
@@ -330,7 +350,12 @@ pub(super) fn set_deps(
     let node_platforms = node.platform_features.platforms();
     for (dep, dep_node) in ctx.resolve.deps_of(&node.package_id) {
         // A proc-macro built nowhere gets no rules, so no edge to it (Fable N20).
-        if super::rules::is_proc_macro_built_nowhere(dep_node, ctx) {
+        // One that only a native graph builds has its variant alone: only that
+        // graph's variant rules, which `dep_label` points at the variant, may
+        // depend on it.
+        if super::rules::is_proc_macro_without_main_rules(dep_node, ctx)
+            && !native_variant_dep(node, dep_node)
+        {
             continue;
         }
         if !dep
@@ -439,7 +464,10 @@ fn dep_label(
     if let Some(module) = &node.platform_features.wasm_rules {
         // A wasm module's own graph: its target dependencies are that module's
         // variants; build dependencies and proc-macros are host compilations.
-        if !is_host_context(node, kind)
+        // A native module's graph is the host's triple, so its host-context
+        // libraries are variants of the same graph (`crate::native`).
+        let native = crate::native::native_package(module).is_some();
+        if (native || !is_host_context(node, kind))
             && dep_node
                 .platform_features
                 .wasm_variants
@@ -832,5 +860,164 @@ mod tests {
         let mut pm = RustLibrary::default();
         set_deps(&mut pm, &host_only, CargoTargetKind::Lib, &ctx).unwrap();
         assert_eq!(pm.deps, Set::from([format!("{label}-host")]));
+    }
+
+    /// A registry node named `name`, a library or (with `proc_macro`) a proc-macro.
+    fn registry_node(name: &str, proc_macro: bool) -> BuckalNode {
+        BuckalNode {
+            package_id: PackageId {
+                repr: format!("registry+https://github.com/rust-lang/crates.io-index#{name}@1.0.0"),
+            },
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            features: vec![],
+            platform_features: Default::default(),
+            kind: NodeKind::ThirdParty,
+            edition: Edition::E2021,
+            manifest_path: Utf8PathBuf::from(format!("/registry/{name}/Cargo.toml")),
+            targets: vec![mock_target(
+                name,
+                if proc_macro {
+                    TargetKind::ProcMacro
+                } else {
+                    TargetKind::Lib
+                },
+            )],
+            source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+            links: None,
+            checksum: None,
+        }
+    }
+
+    /// A context whose resolve is `nodes` with a normal edge `from -> to` for each
+    /// pair, on linux-x86_64, with no workspace member.
+    fn edge_ctx(nodes: &[BuckalNode], edges: &[(&str, &str)]) -> BuckalContext {
+        let mut dag = Dag::new();
+        let mut index_map = HashMap::new();
+        for node in nodes {
+            let idx = dag.add_node(node.clone());
+            index_map.insert(node.package_id.clone(), idx);
+        }
+        let idx =
+            |name: &str| index_map[&nodes.iter().find(|n| n.name == name).unwrap().package_id];
+        for (from, to) in edges {
+            dag.add_edge(
+                idx(from),
+                idx(to),
+                BuckalDep {
+                    name: to.replace('-', "_"),
+                    dep_kinds: vec![BuckalDepKind {
+                        kind: DependencyKind::Normal,
+                        target: None,
+                    }],
+                },
+            )
+            .expect("an acyclic fixture");
+        }
+        let mut repo_config = RepoConfig::default();
+        repo_config.feature_platforms.insert(
+            "linux-x86_64".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+        );
+        BuckalContext {
+            buck2_root: None,
+            workspace_members: Some(Default::default()),
+            host_platform_differences: None,
+            host_platform_difference_digests: None,
+            buildscript_inputs: Default::default(),
+            wasm_modules: Default::default(),
+            declared_test_env: Default::default(),
+            standalone_source_requests: Default::default(),
+            root: None,
+            resolve: BuckalResolve {
+                test_only_edges: Default::default(),
+                dag,
+                index_map,
+            },
+            repo_config,
+            workspace_root: Utf8PathBuf::from("/tmp"),
+            workspace_inherit: false,
+            no_merge: false,
+        }
+    }
+
+    /// `node` as its variant rule in `module`'s graph is emitted from.
+    fn as_variant_rule(node: &BuckalNode, module: &str) -> BuckalNode {
+        let mut variant = node.clone();
+        variant.platform_features.wasm_rules = Some(module.to_owned());
+        variant
+    }
+
+    #[test]
+    fn test_a_native_proc_macro_depends_on_its_graph_variants_and_a_wasm_one_on_host_rules() {
+        // `pm` (a proc-macro, a host compilation) uses `syn`; both have a variant in
+        // the graph `key`. In a native graph the proc-macro's host-context edge is
+        // the variant (`syn-native-app`); in a wasm graph it stays the host rule.
+        for (key, expected) in [("native:app", "syn-native-app"), ("app", "syn")] {
+            let mut pm = registry_node("pm", true);
+            let mut syn = registry_node("syn", false);
+            for node in [&mut pm, &mut syn] {
+                node.platform_features.host_context = true;
+                node.platform_features
+                    .wasm_variants
+                    .insert(key.to_owned(), Default::default());
+            }
+            let ctx = edge_ctx(&[pm.clone(), syn.clone()], &[("pm", "syn")]);
+            let dep = BuckalDep {
+                name: "syn".to_owned(),
+                dep_kinds: vec![],
+            };
+            let (label, _) = dep_label(
+                &as_variant_rule(&pm, key),
+                CargoTargetKind::Lib,
+                &dep,
+                &syn,
+                &ctx,
+            )
+            .unwrap();
+            assert!(label.ends_with(&format!(":{expected}")), "{key}: {label}");
+        }
+    }
+
+    #[test]
+    fn test_a_main_rule_gets_no_edge_to_a_proc_macro_only_a_native_graph_builds() {
+        // `thiserror-impl` has no main rules (only a native graph builds it), so the
+        // main rule of `thiserror`, which the workspace builds nowhere, gets no edge
+        // to it; the native variant of `thiserror` reaches its variant.
+        let mut thiserror = registry_node("thiserror", false);
+        let mut thiserror_impl = registry_node("thiserror-impl", true);
+        for node in [&mut thiserror, &mut thiserror_impl] {
+            node.platform_features
+                .wasm_variants
+                .insert("native:app".to_owned(), Default::default());
+        }
+        let ctx = edge_ctx(
+            &[thiserror.clone(), thiserror_impl.clone()],
+            &[("thiserror", "thiserror-impl")],
+        );
+        assert!(crate::buckify::rules::is_proc_macro_without_main_rules(
+            &thiserror_impl,
+            &ctx
+        ));
+
+        let mut main = RustLibrary::default();
+        set_deps(&mut main, &thiserror, CargoTargetKind::Lib, &ctx).unwrap();
+        assert!(main.deps.is_empty(), "{:?}", main.deps);
+
+        let mut variant = RustLibrary::default();
+        set_deps(
+            &mut variant,
+            &as_variant_rule(&thiserror, "native:app"),
+            CargoTargetKind::Lib,
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            variant.deps,
+            Set::from([
+                "//third-party/rust/crates/thiserror-impl/1.0.0:thiserror-impl-native-app"
+                    .to_owned()
+            ])
+        );
     }
 }
