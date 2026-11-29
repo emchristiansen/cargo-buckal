@@ -581,7 +581,7 @@ pub(super) fn test_variant_build_target(build_target: &BuckalTarget) -> BuckalTa
 /// The build script target of a package's variant in `module`'s wasm graph:
 /// `build-script-build` becomes `build-script-wasm-<module>-build`, or
 /// `build-script-native-<package>-build` in a native module's graph
-/// (`native.<package>`, [`crate::native`]).
+/// (`native:<package>`, [`crate::native`]).
 pub(super) fn wasm_variant_build_target(build_target: &BuckalTarget, module: &str) -> BuckalTarget {
     let build_name = get_build_name(&build_target.name);
     BuckalTarget {

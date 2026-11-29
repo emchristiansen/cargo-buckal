@@ -6496,3 +6496,195 @@ fn test_a_universe_compiles_the_project_root_package_and_names_an_unexposable_ow
 
 /// The load generation writes beside a standalone universe's source exposure.
 const RUST_FILEGROUP_LOAD: &str = "load(\"@prelude//rust:sources.bzl\", \"rust_filegroup\")";
+
+/// A `[native]` workspace: `app`'s `server` feature alone enables the registry
+/// crates `thiserror` (whose proc-macro `thiserror-impl` uses `syn` with
+/// `extra-traits`) and `syn` with `full`, and its binary `app-server` is the native
+/// module. No workspace build enables `server`, so only the native graph builds
+/// these crates.
+fn native_fixture() -> Kept {
+    let base = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let home = dir.path().join("home");
+    let registry = dir.path().join("registry");
+    write(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"app\"]\n",
+    );
+    write(
+        &ws.join("app/Cargo.toml"),
+        &manifest(
+            "app",
+            r#"[features]
+server = ["dep:thiserror", "dep:syn"]
+[dependencies]
+thiserror = { version = "2.0.20", optional = true }
+syn = { version = "2.0.0", optional = true, features = ["full"] }
+[package.metadata.buck2.native]
+bin = "app-server"
+features = ["server"]
+"#,
+        ),
+    );
+    write(&ws.join("app/src/lib.rs"), "");
+    write(&ws.join("app/src/bin/app-server.rs"), "fn main() {}\n");
+    let krate = |name: &str, version: &str, body: &str, n: usize| {
+        let dir = registry.join(format!("{name}-{version}"));
+        write(
+            &dir.join("Cargo.toml"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n{body}"
+            ),
+        );
+        write(&dir.join("src/lib.rs"), "");
+        write(
+            &dir.join(".cargo-checksum.json"),
+            &format!("{{\"files\":{{}},\"package\":\"{n:064x}\"}}"),
+        );
+    };
+    krate(
+        "syn",
+        "2.0.0",
+        "[features]\nfull = []\nextra-traits = []\n",
+        1,
+    );
+    krate(
+        "thiserror-impl",
+        "2.0.20",
+        "[lib]\nproc-macro = true\n[dependencies]\nsyn = { version = \"2.0.0\", features = [\"extra-traits\"] }\n",
+        2,
+    );
+    krate(
+        "thiserror",
+        "2.0.20",
+        "[dependencies]\nthiserror-impl = { version = \"=2.0.20\" }\n",
+        3,
+    );
+    write(
+        &ws.join(".cargo/config.toml"),
+        &format!(
+            "[source.crates-io]\nreplace-with = \"fixture\"\n[source.fixture]\ndirectory = {:?}\n",
+            registry.to_str().unwrap()
+        ),
+    );
+    write(&ws.join(".buckconfig"), "[cells]\nroot = .\n");
+    write(
+        &ws.join("buckal.toml"),
+        r#"ignore_tests = false
+
+[feature_platforms]
+linux-x86_64 = "x86_64-unknown-linux-gnu"
+
+[platforms]
+execution = "linux-x86_64"
+
+[native]
+packages = ["app"]
+triple = "x86_64-unknown-linux-gnu"
+"#,
+    );
+    std::fs::create_dir_all(&home).unwrap();
+    copy_dir(&base.home, &home);
+    Fixture {
+        _dir: dir,
+        ws,
+        home,
+    }
+    .with_keepalive(base)
+}
+
+#[test]
+fn test_a_native_graph_through_generation() {
+    let f = native_fixture();
+    f.migrate(&[]);
+    let crate_dir = |name: &str, version: &str| format!("third-party/rust/crates/{name}/{version}");
+
+    // The module is the binary, on the graph's library variant, which reaches the
+    // registry crates' variants.
+    let app = f.buck("app");
+    let server = rule(&app, "app-server-native-app");
+    assert!(server.contains("\":app-native-app\""), "{server}");
+    let lib = rule(&app, "app-native-app");
+    assert!(lib.contains("\"server\""), "{lib}");
+    assert!(
+        lib.contains("\"//third-party/rust/crates/thiserror/2.0.20:thiserror-native-app\""),
+        "{lib}"
+    );
+
+    let thiserror = f.buck(&crate_dir("thiserror", "2.0.20"));
+    let variant = rule(&thiserror, "thiserror-native-app");
+    assert!(
+        variant.contains(
+            "\"//third-party/rust/crates/thiserror-impl/2.0.20:thiserror-impl-native-app\""
+        ),
+        "{variant}"
+    );
+
+    // The proc-macro only the native graph builds: its variant, as a proc-macro,
+    // on `syn`'s variant, and no main rule.
+    let thiserror_impl = f.buck(&crate_dir("thiserror-impl", "2.0.20"));
+    let pm = rule(&thiserror_impl, "thiserror-impl-native-app");
+    assert!(pm.contains("    proc_macro = True,"), "{pm}");
+    assert!(
+        pm.contains("\"//third-party/rust/crates/syn/2.0.0:syn-native-app\""),
+        "{pm}"
+    );
+    assert!(
+        !thiserror_impl.contains("    name = \"thiserror-impl\",\n"),
+        "{thiserror_impl}"
+    );
+
+    // `syn` is built for the target (`full`, through `app`) and the host
+    // (`extra-traits`, through the proc-macro): one variant with both.
+    let syn = f.buck(&crate_dir("syn", "2.0.0"));
+    let syn_variant = rule(&syn, "syn-native-app");
+    for feature in ["\"full\"", "\"extra-traits\""] {
+        assert!(syn_variant.contains(feature), "{syn_variant}");
+    }
+
+    // No rule names a third-party rule that its BUCK file does not define (the
+    // main `thiserror` rule once depended on a `thiserror-impl` that does not exist).
+    for content in [&app, &thiserror, &thiserror_impl, &syn] {
+        for label in content
+            .split('"')
+            .filter(|s| s.starts_with("//third-party/rust/crates/"))
+        {
+            let (package, name) = label[2..].split_once(':').expect("a label");
+            let target = f.buck(package);
+            assert!(
+                target.contains(&format!("    name = \"{name}\",\n")),
+                "`{label}` names no rule of {package}/BUCK:\n{target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_a_native_triple_other_than_the_hosts_is_refused() {
+    // The host-context libraries share the graph's variants, which holds only for
+    // the host's triple.
+    let f = native_fixture();
+    let config = std::fs::read_to_string(f.ws.join("buckal.toml")).unwrap();
+    write(
+        &f.ws.join("buckal.toml"),
+        &config
+            .replace(
+                "[platforms]",
+                "wasm32 = \"wasm32-unknown-unknown\"\n\n[platforms]",
+            )
+            .replace(
+                "triple = \"x86_64-unknown-linux-gnu\"",
+                "triple = \"wasm32-unknown-unknown\"",
+            ),
+    );
+    let output = f.output(&["migrate"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "`[native] triple` is wasm32-unknown-unknown, but the host builds x86_64-unknown-linux-gnu"
+        ),
+        "{stderr}"
+    );
+}

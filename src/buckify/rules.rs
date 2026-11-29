@@ -3376,7 +3376,7 @@ mod tests {
 
     #[test]
     fn test_a_native_module_is_its_binary_with_the_graph_library_and_no_alias() {
-        let rules = root_module_rules("native.foo", None);
+        let rules = root_module_rules("native:foo", None);
         let names: Vec<&str> = rules
             .iter()
             .map(|rule| match rule {
@@ -3420,7 +3420,7 @@ mod tests {
         let mut node = registry_dep_node();
         node.targets[0].kind = vec![TargetKind::ProcMacro];
         node.platform_features.wasm_variants.insert(
-            "native.app".to_owned(),
+            "native:app".to_owned(),
             WasmVariant {
                 platform: "linux-x86_64".to_owned(),
                 ..Default::default()

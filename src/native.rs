@@ -26,8 +26,8 @@
 //! other rules.
 //!
 //! The variants are kept among a node's `wasm_variants` under the module key
-//! `native.<package>` ([`native_module_key`]); [`native_package`] recognises such a
-//! key, and the rule names drop the `native.` prefix.
+//! `native:<package>` ([`native_module_key`]); [`native_package`] recognises such a
+//! key, and the rule names drop the `native:` prefix.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -39,13 +39,15 @@ use crate::platform_features::{
 };
 use crate::wasm::profile_flags;
 
-/// The prefix of a native module's key (a package name holds no `.`).
-pub const NATIVE_KEY_PREFIX: &str = "native.";
+/// The prefix of a native module's key. No wasm module key can start with it: a
+/// wasm key is a package name, or `<package>.<variant>`, and neither a package
+/// name nor a variant name holds a `:`.
+pub const NATIVE_KEY_PREFIX: &str = "native:";
 
 /// The profile a declaration builds with when it names none.
 pub const DEFAULT_PROFILE: &str = "dev";
 
-/// The module key of `package`'s native binary: `native.<package>`.
+/// The module key of `package`'s native binary: `native:<package>`.
 pub fn native_module_key(package: &str) -> String {
     format!("{NATIVE_KEY_PREFIX}{package}")
 }
@@ -53,6 +55,30 @@ pub fn native_module_key(package: &str) -> String {
 /// The package of a native module key, or `None` for a wasm module key.
 pub fn native_package(key: &str) -> Option<&str> {
     key.strip_prefix(NATIVE_KEY_PREFIX)
+}
+
+/// The triple host compilations are built for: `[platforms] execution`'s
+/// `feature_platforms` triple, or else rustc's host.
+pub fn host_triple(config: &crate::config::RepoConfig) -> Result<String> {
+    if let Some(execution) = &config.platforms.execution {
+        return config
+            .feature_platforms
+            .get(execution)
+            .cloned()
+            .with_context(|| {
+                format!("`[platforms] execution` names `{execution}`, which `feature_platforms` does not")
+            });
+    }
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let output = std::process::Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .with_context(|| format!("failed to run `{rustc} -vV`"))?;
+    let text = String::from_utf8(output.stdout)?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(str::to_owned)
+        .with_context(|| format!("`{rustc} -vV` names no host"))
 }
 
 /// A package's `[package.metadata.buck2.native]`.
@@ -256,12 +282,170 @@ fn merge_host_lib(
 
 #[cfg(test)]
 mod tests {
-    use super::{native_module_key, native_package};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    use cargo_metadata::PackageId;
+
+    use super::{declared_native_features, merge_host_lib, native_module_key, native_package};
+    use crate::platform_features::{PackageGraphHostLib, UnitProfile, WasmVariant};
+
+    fn set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn id(name: &str) -> PackageId {
+        PackageId {
+            repr: format!("registry+https://github.com/rust-lang/crates.io-index#{name}@1.0.0"),
+        }
+    }
+
+    /// Cargo's build-override profile for host units in a release build.
+    fn host_profile() -> UnitProfile {
+        serde_json::from_value(serde_json::json!({
+            "opt_level": "0", "lto": "false", "codegen_units": 256, "debuginfo": 0,
+            "debug_assertions": false, "overflow_checks": false, "incremental": false,
+            "panic": "unwind", "strip": {"resolved": "None"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_a_host_library_joins_its_target_variant_or_gets_its_own() {
+        let mut variants: HashMap<PackageId, BTreeMap<String, WasmVariant>> = HashMap::new();
+        // `syn` is in the graph's target context with `full`.
+        variants.entry(id("syn")).or_default().insert(
+            "native:app".to_owned(),
+            WasmVariant {
+                platform: "linux-x86_64".to_owned(),
+                features: set(&["full"]),
+                normal: set(&["proc-macro2"]),
+                rustc_flags: vec!["-Copt-level=3".to_owned()],
+                ..Default::default()
+            },
+        );
+        // The host context also builds `syn`, with `extra-traits`: one variant,
+        // the union of both, keeping the target's flags.
+        merge_host_lib(
+            &mut variants,
+            id("syn"),
+            "native:app",
+            PackageGraphHostLib {
+                features: set(&["extra-traits"]),
+                normal: set(&["quote"]),
+                build: BTreeSet::new(),
+                profile: Some(host_profile()),
+            },
+            "linux-x86_64",
+        )
+        .unwrap();
+        let syn = &variants[&id("syn")]["native:app"];
+        assert_eq!(syn.features, set(&["extra-traits", "full"]));
+        assert_eq!(syn.normal, set(&["proc-macro2", "quote"]));
+        assert_eq!(syn.rustc_flags, ["-Copt-level=3"]);
+
+        // A proc-macro only the host context builds gets a variant of its own, with
+        // its host unit's profile flags.
+        merge_host_lib(
+            &mut variants,
+            id("pm"),
+            "native:app",
+            PackageGraphHostLib {
+                features: set(&["default"]),
+                normal: set(&["syn"]),
+                build: BTreeSet::new(),
+                profile: Some(host_profile()),
+            },
+            "linux-x86_64",
+        )
+        .unwrap();
+        let pm = &variants[&id("pm")]["native:app"];
+        assert_eq!(pm.features, set(&["default"]));
+        assert_eq!(pm.normal, set(&["syn"]));
+        assert!(!pm.root && pm.bin.is_none());
+        assert!(
+            pm.rustc_flags.contains(&"-Copt-level=0".to_owned()),
+            "{:?}",
+            pm.rustc_flags
+        );
+    }
+
+    #[test]
+    fn test_declared_native_features_reach_cargo_metadata() {
+        // `app` declares `server`, which alone enables its optional `extra`: the
+        // features `cargo metadata` resolves with are `app/server`, and with them the
+        // resolve has the edge `app -> extra`, which it otherwise lacks.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |path: &str, content: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = [\"app\", \"extra\"]\n",
+        );
+        write(
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nserver = [\"dep:extra\"]\n\
+             [dependencies]\nextra = { path = \"../extra\", optional = true }\n\
+             [package.metadata.buck2.native]\nbin = \"app-server\"\nfeatures = [\"server\"]\n",
+        );
+        write("app/src/lib.rs", "");
+        write("app/src/bin/app-server.rs", "fn main() {}\n");
+        write(
+            "extra/Cargo.toml",
+            "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("extra/src/lib.rs", "");
+        let metadata = |features: &[String]| {
+            let mut command = cargo_metadata::MetadataCommand::new();
+            command
+                .manifest_path(root.join("Cargo.toml"))
+                .other_options(vec!["--offline".to_owned()]);
+            if !features.is_empty() {
+                command.features(cargo_metadata::CargoOpt::SomeFeatures(features.to_vec()));
+            }
+            command.exec().expect("cargo metadata")
+        };
+        let plain = metadata(&[]);
+        let features = declared_native_features(
+            &["app".to_owned()],
+            &plain.packages,
+            &plain.workspace_members,
+        )
+        .unwrap();
+        assert_eq!(features, ["app/server"]);
+        let app_deps = |metadata: &cargo_metadata::Metadata| {
+            let resolve = metadata.resolve.as_ref().unwrap();
+            let app = plain
+                .packages
+                .iter()
+                .find(|p| p.name.as_str() == "app")
+                .unwrap()
+                .id
+                .clone();
+            resolve
+                .nodes
+                .iter()
+                .find(|n| n.id == app)
+                .unwrap()
+                .deps
+                .iter()
+                .map(|d| d.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(app_deps(&plain).is_empty());
+        assert_eq!(app_deps(&metadata(&features)), ["extra"]);
+    }
 
     #[test]
     fn test_native_module_keys_round_trip_and_stay_apart_from_wasm_keys() {
-        assert_eq!(native_module_key("ccc_web_dx"), "native.ccc_web_dx");
-        assert_eq!(native_package("native.ccc_web_dx"), Some("ccc_web_dx"));
+        assert_eq!(native_module_key("ccc_web_dx"), "native:ccc_web_dx");
+        assert_eq!(native_package("native:ccc_web_dx"), Some("ccc_web_dx"));
+        // A wasm package literally named `native` with a variant is a wasm key.
+        assert_eq!(native_package("native.voice"), None);
         // A wasm module key is a package name, or `<package>.<variant>`.
         assert_eq!(native_package("ccc_web_dx"), None);
         assert_eq!(native_package("observatory_site.voice"), None);

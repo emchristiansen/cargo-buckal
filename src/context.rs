@@ -500,6 +500,18 @@ impl BuckalContext {
                 ));
                 std::process::exit(1);
             };
+            // A native graph's host-context libraries join its variants, which holds
+            // only when the graph's triple is the host's (crate::native).
+            let host = crate::native::host_triple(&repo_config).unwrap_or_else(|error| {
+                buckal_error!(format!("{error:#}"));
+                std::process::exit(1);
+            });
+            if host != triple {
+                buckal_error!(format!(
+                    "`[native] triple` is {triple}, but the host builds {host}: a native graph's host libraries share its variants, so the triple must be the host's"
+                ));
+                std::process::exit(1);
+            }
             let members: std::collections::BTreeMap<String, PackageId> = cargo_metadata
                 .workspace_members
                 .iter()
@@ -527,14 +539,8 @@ impl BuckalContext {
                 };
                 let variants = &mut resolve.dag[idx].platform_features.wasm_variants;
                 for (key, variant) in by_module {
-                    // A wasm module key spelled like a native one (a wasm package named
-                    // `native` with variants).
-                    if variants.insert(key.clone(), variant).is_some() {
-                        buckal_error!(format!(
-                            "`[native] packages`: the native module `{key}` has the key of a `[wasm] packages` module variant; rename that package"
-                        ));
-                        std::process::exit(1);
-                    }
+                    // No wasm key starts with `native:` (crate::native::NATIVE_KEY_PREFIX).
+                    variants.insert(key, variant);
                 }
             }
         }
