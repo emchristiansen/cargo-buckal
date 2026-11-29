@@ -26,7 +26,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Package, PackageId};
 
-use crate::platform_features::{WasmBin, WasmVariant, resolve_package_graph};
+use crate::platform_features::{
+    PackageGraphHostLib, WasmBin, WasmVariant, resolve_package_graph_with_host,
+};
 use crate::wasm::profile_flags;
 
 /// The prefix of a native module's key (a package name holds no `.`).
@@ -141,6 +143,18 @@ pub fn declared_native_features(
     Ok(features)
 }
 
+/// What [`resolve_native_modules`] resolves: the variants, and the host-context
+/// libraries of every graph (proc-macros and what they use), merged by package.
+#[derive(Debug, Default)]
+pub struct NativeModules {
+    /// The `<lib>-native-<package>` variants, by package and module key.
+    pub variants: HashMap<PackageId, BTreeMap<String, WasmVariant>>,
+    /// The graphs' host-context libraries. A proc-macro that only such a graph
+    /// uses is built nowhere else, so it takes this resolution on the execution
+    /// platform; without it, it gets no rules and its users no edge to it.
+    pub host: HashMap<PackageId, PackageGraphHostLib>,
+}
+
 /// The `<lib>-native-<package>` variants of every package in `modules` (package
 /// names), by package and module key ([`native_module_key`]): each package's own
 /// graph for `triple`, whose `feature_platforms` name is `platform`.
@@ -151,8 +165,9 @@ pub fn resolve_native_modules(
     manifest_path: Option<&str>,
     packages: &HashMap<PackageId, Package>,
     members: &BTreeMap<String, PackageId>,
-) -> Result<HashMap<PackageId, BTreeMap<String, WasmVariant>>> {
+) -> Result<NativeModules> {
     let mut variants: HashMap<PackageId, BTreeMap<String, WasmVariant>> = HashMap::new();
+    let mut host: HashMap<PackageId, PackageGraphHostLib> = HashMap::new();
     let mut seen = BTreeSet::new();
     for module in modules {
         if !seen.insert(module) {
@@ -165,7 +180,7 @@ pub fn resolve_native_modules(
             bail!("`[native] packages`: `{module}` declares no `[package.metadata.buck2.native]`");
         };
         let key = native_module_key(module);
-        let graph = resolve_package_graph(
+        let (graph, host_libs) = resolve_package_graph_with_host(
             manifest_path,
             packages,
             module,
@@ -173,6 +188,16 @@ pub fn resolve_native_modules(
             &declaration.profile,
             triple,
         )?;
+        for (pkg, lib) in host_libs {
+            let merged = host.entry(pkg).or_insert_with(|| PackageGraphHostLib {
+                features: Default::default(),
+                normal: Default::default(),
+                build: Default::default(),
+            });
+            merged.features.extend(lib.features);
+            merged.normal.extend(lib.normal);
+            merged.build.extend(lib.build);
+        }
         if !graph.contains_key(id) {
             bail!(
                 "`[native] packages`: `{module}`'s own graph does not compile its library for {triple}"
@@ -200,7 +225,7 @@ pub fn resolve_native_modules(
             );
         }
     }
-    Ok(variants)
+    Ok(NativeModules { variants, host })
 }
 
 #[cfg(test)]
