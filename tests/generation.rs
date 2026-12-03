@@ -6822,3 +6822,40 @@ fn test_preparing_one_package_source_addition_keeps_other_package_plans() {
         );
     }
 }
+
+#[test]
+fn test_prepared_migration_refuses_a_mapping_below_a_file_in_a_nested_buck_package() {
+    let f = fixture();
+    write(&f.ws.join("app/nested/BUCK"), "# nested Buck package\n");
+    write(&f.ws.join("app/nested/data"), "existing file\n");
+    write(
+        &f.ws.join("buckal.toml"),
+        &format!(
+            "{BUCKAL_TOML}\n[fixups.app.mapped_srcs]\n\"//extra:source\" = \"nested/data/child\"\n"
+        ),
+    );
+    let expected =
+        "`app/nested/data/child` is below `app/nested/data`, a file of the package's own sources";
+    let conventional = f.output(&["migrate", "--no-cache"]);
+    let conventional_stderr = String::from_utf8_lossy(&conventional.stderr);
+    assert!(!conventional.status.success(), "{conventional_stderr}");
+    assert!(
+        conventional_stderr.contains(expected),
+        "{conventional_stderr}"
+    );
+
+    let resolved = f._dir.path().join("resolved");
+    let plan = f._dir.path().join("plan");
+    f.run(&["resolve-migration", "--output", resolved.to_str().unwrap()]);
+    let prepared = f.output(&[
+        "prepare-migration",
+        "--resolved",
+        resolved.join("context.json").to_str().unwrap(),
+        "--output",
+        plan.to_str().unwrap(),
+    ]);
+    let prepared_stderr = String::from_utf8_lossy(&prepared.stderr);
+    assert!(!prepared.status.success(), "{prepared_stderr}");
+    assert!(prepared_stderr.contains(expected), "{prepared_stderr}");
+    assert!(!plan.exists());
+}

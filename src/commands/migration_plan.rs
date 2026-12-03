@@ -442,6 +442,12 @@ fn prepare_plan(args: &PrepareMigrationArgs) -> Result<()> {
         .as_ref()
         .and_then(BuckalCache::previous_fixups_record);
 
+    // The isolated action has package boundary markers, but not the files behind them.
+    // Validate destinations against the same full projection as ordinary migration.
+    for node in context.resolve.nodes() {
+        crate::buckify::validate_prepared_mapped_srcs(node, &context)?;
+    }
+
     let mut outputs = BTreeMap::new();
     fs::create_dir(&args.output)?;
     fs::create_dir(args.output.join("packages"))?;
