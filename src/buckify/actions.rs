@@ -52,139 +52,9 @@ impl BuckalChange {
                             format!("{} v{}", node.name, node.version)
                         );
 
-                        let is_third_party_pkg = is_third_party(node);
-                        // A path package a standalone universe generates into its
-                        // own tree, whose BUCK file it writes whole.
-                        let path_package =
-                            vendored_path_package_dir(&node.package_id, &ctx.workspace_root);
-                        let whole = is_third_party_pkg || path_package.is_some();
-
-                        // Vendor package sources
-                        let vendor_dir = if let Some(dir) = &path_package {
-                            get_buck2_root()
-                                .map(|root| root.join(dir))
-                                .unwrap_or_exit_ctx("failed to get vendor directory")
-                        } else if !is_third_party_pkg {
-                            node.manifest_path.parent().unwrap().to_owned()
-                        } else {
-                            get_buck2_root()
-                                .and_then(|root| Ok(root.join(generated_package_dir(node)?)))
-                                .unwrap_or_exit_ctx("failed to get vendor directory")
-                        };
-
-                        // Generate BUCK rules
-                        let mut buck_rules = if path_package.is_some() {
-                            super::rules::vendored_path_package_rules(
-                                buckify_root_node(node, ctx),
-                                node,
-                                ctx,
-                            )
-                        } else if !is_third_party_pkg {
-                            buckify_root_node(node, ctx)
-                        } else {
-                            buckify_dep_node(node, ctx)
-                        };
-
-                        // Export workspace manifest
-                        let workspace_manifest_path = ctx.workspace_root.join("Cargo.toml");
-                        if ctx.workspace_inherit
-                            && !workspace_emitted
-                            && node.manifest_path == workspace_manifest_path
-                        {
-                            buck_rules.push(Rule::ExportFile(emit_export_file()));
-                            workspace_emitted = true;
-                        }
-
-                        // Patch BUCK Rules
-                        let buck_path = vendor_dir.join("BUCK");
-                        let fixup_flags = FixupFlags {
-                            current: ctx
-                                .repo_config
-                                .fixups
-                                .get(&node.name)
-                                .map(|fixup| fixup.rustc_flags.as_slice())
-                                .unwrap_or_default(),
-                            previous: self.previous_fixup_rustc_flags.as_ref().map(|flags| {
-                                flags.get(&node.name).map(Vec::as_slice).unwrap_or_default()
-                            }),
-                        };
-                        // What the previous generation's fixup added to each rule's
-                        // sets (known when the cache records its fixups).
-                        let previous_sets = self.previous_fixups.as_ref().map(|fixups| {
-                            let build_scripts = build_script_names(&buck_rules);
-                            let fixup = fixups.get(&node.name).cloned().unwrap_or_default();
-                            buck_rules
-                                .iter()
-                                .filter_map(|rule| {
-                                    let name = rule.name()?.to_owned();
-                                    Some((
-                                        name,
-                                        fixup_set_contributions(&fixup, rule, &build_scripts),
-                                    ))
-                                })
-                                .collect::<std::collections::BTreeMap<_, _>>()
-                        });
-                        merge_rules(
-                            &buck_path,
-                            &mut buck_rules,
-                            ctx,
-                            fixup_flags,
-                            previous_sets.as_ref(),
-                        );
-
-                        // Generate the BUCK file, keeping what a first-party package's
-                        // BUCK file has beyond the rules generation owns.
-                        let mut buck_content = if whole {
-                            if let Err(error) = check_namespace(&buck_rules, &[], &[]) {
-                                buckal_error!(format!(
-                                    "{buck_path}: {error}; it is left unchanged"
-                                ));
-                                std::process::exit(1);
-                            }
-                            gen_buck_content(&buck_rules)
-                        } else {
-                            let owned = OwnedNames::of(
-                                node,
-                                &buck_rules,
-                                ctx,
-                                self.previous_fixups.as_ref(),
-                            );
-                            let hand = match hand_written(&buck_path, &owned) {
-                                Ok(hand) => hand,
-                                Err(error) => {
-                                    buckal_error!(error);
-                                    std::process::exit(1);
-                                }
-                            };
-                            // A kept hand-written load already binds the macro.
-                            if hand.binds_macro {
-                                for rule in &mut buck_rules {
-                                    if let Rule::PackageMacro(m) = rule {
-                                        m.load = false;
-                                    }
-                                }
-                            }
-                            // The workspace-root rules spliced into this file later.
-                            let reserved = if vendor_dir == ctx.workspace_root {
-                                root_owned_names(ctx)
-                            } else {
-                                Vec::new()
-                            };
-                            if let Err(error) = check_namespace(&buck_rules, &hand.calls, &reserved)
-                            {
-                                buckal_error!(format!(
-                                    "{buck_path}: {error}; it is left unchanged"
-                                ));
-                                std::process::exit(1);
-                            }
-                            gen_buck_content_preserving(&buck_rules, &hand.loads, &hand.statements)
-                        };
-                        if !is_third_party_pkg {
-                            buck_content =
-                                windows::patch_root_windows_rustc_flags(buck_content, ctx, node);
-                        }
-                        buck_content = cross::patch_rust_test_target_compatible_with(buck_content);
-                        writes.push((buck_path, buck_content));
+                        let (path, content, exported_workspace) = self.emit_package(ctx, node);
+                        workspace_emitted |= exported_workspace;
+                        writes.push((path, content));
                     }
                 }
                 ChangeType::Removed => {
@@ -218,6 +88,16 @@ impl BuckalChange {
             }
         }
 
+        self.finish(ctx, writes, removals, workspace_emitted)
+    }
+
+    pub(crate) fn finish(
+        &self,
+        ctx: &BuckalContext,
+        mut writes: Vec<(Utf8PathBuf, String)>,
+        removals: Vec<Utf8PathBuf>,
+        workspace_emitted: bool,
+    ) -> Option<PackageTablesRecord> {
         // The rules generation owns in the workspace-root BUCK file outside a root
         // package's own rules: the workspace manifest's export (for a virtual
         // workspace, or a root package not regenerated now) and the
@@ -351,6 +231,126 @@ impl BuckalChange {
                 std::process::exit(1);
             }
         }
+    }
+
+    pub(crate) fn emit_package(
+        &self,
+        ctx: &BuckalContext,
+        node: &BuckalNode,
+    ) -> (Utf8PathBuf, String, bool) {
+        let is_third_party_pkg = is_third_party(node);
+        // A path package a standalone universe generates into its
+        // own tree, whose BUCK file it writes whole.
+        let path_package = vendored_path_package_dir(&node.package_id, &ctx.workspace_root);
+        let whole = is_third_party_pkg || path_package.is_some();
+
+        // Vendor package sources
+        let vendor_dir = if let Some(dir) = &path_package {
+            get_buck2_root()
+                .map(|root| root.join(dir))
+                .unwrap_or_exit_ctx("failed to get vendor directory")
+        } else if !is_third_party_pkg {
+            node.manifest_path.parent().unwrap().to_owned()
+        } else {
+            get_buck2_root()
+                .and_then(|root| Ok(root.join(generated_package_dir(node)?)))
+                .unwrap_or_exit_ctx("failed to get vendor directory")
+        };
+
+        // Generate BUCK rules
+        let mut buck_rules = if path_package.is_some() {
+            super::rules::vendored_path_package_rules(buckify_root_node(node, ctx), node, ctx)
+        } else if !is_third_party_pkg {
+            buckify_root_node(node, ctx)
+        } else {
+            buckify_dep_node(node, ctx)
+        };
+
+        // Export workspace manifest
+        let workspace_manifest_path = ctx.workspace_root.join("Cargo.toml");
+        let exports_workspace =
+            ctx.workspace_inherit && node.manifest_path == workspace_manifest_path;
+        if exports_workspace {
+            buck_rules.push(Rule::ExportFile(emit_export_file()));
+        }
+
+        // Patch BUCK Rules
+        let buck_path = vendor_dir.join("BUCK");
+        let fixup_flags = FixupFlags {
+            current: ctx
+                .repo_config
+                .fixups
+                .get(&node.name)
+                .map(|fixup| fixup.rustc_flags.as_slice())
+                .unwrap_or_default(),
+            previous: self
+                .previous_fixup_rustc_flags
+                .as_ref()
+                .map(|flags| flags.get(&node.name).map(Vec::as_slice).unwrap_or_default()),
+        };
+        // What the previous generation's fixup added to each rule's
+        // sets (known when the cache records its fixups).
+        let previous_sets = self.previous_fixups.as_ref().map(|fixups| {
+            let build_scripts = build_script_names(&buck_rules);
+            let fixup = fixups.get(&node.name).cloned().unwrap_or_default();
+            buck_rules
+                .iter()
+                .filter_map(|rule| {
+                    let name = rule.name()?.to_owned();
+                    Some((name, fixup_set_contributions(&fixup, rule, &build_scripts)))
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
+        merge_rules(
+            &buck_path,
+            &mut buck_rules,
+            ctx,
+            fixup_flags,
+            previous_sets.as_ref(),
+        );
+
+        // Generate the BUCK file, keeping what a first-party package's
+        // BUCK file has beyond the rules generation owns.
+        let mut buck_content = if whole {
+            if let Err(error) = check_namespace(&buck_rules, &[], &[]) {
+                buckal_error!(format!("{buck_path}: {error}; it is left unchanged"));
+                std::process::exit(1);
+            }
+            gen_buck_content(&buck_rules)
+        } else {
+            let owned = OwnedNames::of(node, &buck_rules, ctx, self.previous_fixups.as_ref());
+            let hand = match hand_written(&buck_path, &owned) {
+                Ok(hand) => hand,
+                Err(error) => {
+                    buckal_error!(error);
+                    std::process::exit(1);
+                }
+            };
+            // A kept hand-written load already binds the macro.
+            if hand.binds_macro {
+                for rule in &mut buck_rules {
+                    if let Rule::PackageMacro(m) = rule {
+                        m.load = false;
+                    }
+                }
+            }
+            // The workspace-root rules spliced into this file later.
+            let reserved = if vendor_dir == ctx.workspace_root {
+                root_owned_names(ctx)
+            } else {
+                Vec::new()
+            };
+            if let Err(error) = check_namespace(&buck_rules, &hand.calls, &reserved) {
+                buckal_error!(format!("{buck_path}: {error}; it is left unchanged"));
+                std::process::exit(1);
+            }
+            gen_buck_content_preserving(&buck_rules, &hand.loads, &hand.statements)
+        };
+        if !is_third_party_pkg {
+            buck_content = windows::patch_root_windows_rustc_flags(buck_content, ctx, node);
+        }
+        buck_content = cross::patch_rust_test_target_compatible_with(buck_content);
+        (buck_path, buck_content, exports_workspace)
     }
 }
 
