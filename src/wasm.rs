@@ -316,6 +316,27 @@ impl serde::Serialize for TestEnvValue {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for TestEnvValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Wire {
+            Module(String),
+            Sha256 { wasm_sha256: String },
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Module(module) => Self {
+                module,
+                sha256: false,
+            },
+            Wire::Sha256 { wasm_sha256 } => Self {
+                module: wasm_sha256,
+                sha256: true,
+            },
+        })
+    }
+}
+
 /// A list of strings at `value`, or why not (`what` names it).
 fn string_list(value: &serde_json::Value, what: &str) -> Result<Vec<String>> {
     value

@@ -49,7 +49,7 @@ pub const STANDALONE_MANIFEST: &str = "standalone-manifest";
 pub const RUST_FILEGROUP_BZL: &str = "@prelude//rust:sources.bzl";
 
 /// The universe a command generates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Universe {
     /// The Buck2 project's own workspace.
     Root,
@@ -246,13 +246,28 @@ pub fn select(manifest_path: Option<&str>) -> Result<&'static Universe> {
         }
     }
     let universe = Universe::of_manifest(manifest_path, &buck2_root)?;
-    let _ = PROJECT_ROOT.set(buck2_root.clone());
     if matches!(universe, Universe::Standalone { .. }) {
         use crate::buckify::tables::{CellLayout, check_universe_names, standalone_universes};
         let layout = CellLayout::of_project(&buck2_root).map_err(anyhow::Error::msg)?;
         let found = standalone_universes(&buck2_root, &layout).map_err(anyhow::Error::msg)?;
         check_universe_names(&found, Some(&universe)).map_err(anyhow::Error::msg)?;
     }
+    select_prepared(universe, &buck2_root)
+}
+
+/// Use the universe that a full preparation already validated.
+pub(crate) fn select_prepared(universe: Universe, root: &Utf8Path) -> Result<&'static Universe> {
+    if let Universe::Standalone { dir, name } = &universe {
+        use cargo_metadata::camino::Utf8Component;
+        if dir.file_name() != Some(name)
+            || !dir
+                .components()
+                .all(|component| matches!(component, Utf8Component::Normal(_)))
+        {
+            bail!("invalid prepared standalone universe {dir}");
+        }
+    }
+    let _ = PROJECT_ROOT.set(root.to_owned());
     let selected = SELECTED.get_or_init(|| universe.clone());
     if *selected != universe {
         bail!("this command already generates {selected:?}; it cannot also generate {universe:?}");

@@ -1859,6 +1859,21 @@ fn package_location(node: &BuckalNode) -> anyhow::Result<(Utf8PathBuf, Utf8PathB
     Ok((dir, package))
 }
 
+/// Validate mappings against the complete project before a prepared package is staged in isolation.
+/// A package that emits neither target rules nor a standalone source group has no mappings to validate.
+pub(crate) fn validate_prepared_mapped_srcs(
+    node: &BuckalNode,
+    ctx: &BuckalContext,
+) -> anyhow::Result<()> {
+    if let Some(fixup) = ctx.repo_config.fixups.get(&node.name)
+        && (!is_proc_macro_built_nowhere(node, ctx)
+            || ctx.standalone_source_request(node).is_some())
+    {
+        fixup_mapped_srcs(node, fixup)?;
+    }
+    Ok(())
+}
+
 /// The package's `[fixups] mapped_srcs` with destinations as repository paths,
 /// refusing a destination that is absolute, leaves the repository, is the package
 /// directory or above it, repeats, or clashes with the package's own sources or another

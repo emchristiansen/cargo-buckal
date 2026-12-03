@@ -6688,3 +6688,174 @@ fn test_a_native_triple_other_than_the_hosts_is_refused() {
         "{stderr}"
     );
 }
+
+#[test]
+fn test_prepared_package_emission_matches_migrate_across_project_roots() {
+    let conventional = fixture();
+    let planned = fixture();
+    for f in [&conventional, &planned] {
+        let config = format!(
+            "skip_dev_dependency_cycles = true\n{BUCKAL_TOML}\n[package_macro]\ntables = \"packages.bzl\"\n"
+        );
+        write(&f.ws.join("buckal.toml"), &config);
+        let shared = f.ws.join("shared/Cargo.toml");
+        let manifest = std::fs::read_to_string(&shared).unwrap();
+        write(
+            &shared,
+            &format!("{manifest}\n[dev-dependencies]\napp = {{ path = \"../app\" }}\n"),
+        );
+        write(
+            &f.ws.join("app/src/lib.rs"),
+            "const NOTE: &str = include_str!(\"../../extra/NOTE\");\nconst NESTED: &str = include_str!(\"../nested/README\");\n",
+        );
+        write(&f.ws.join("app/nested/BUCK"), "# nested Buck package\n");
+        write(&f.ws.join("app/nested/README"), "nested source\n");
+        write(&f.ws.join("extra/NOTE"), "note\n");
+        write(&f.ws.join("extra/BUCK"), "# locally maintained\n");
+    }
+    conventional.migrate(&["--no-cache"]);
+
+    let resolved = planned._dir.path().join("resolved");
+    let plan = planned._dir.path().join("plan");
+    let outputs = planned._dir.path().join("outputs");
+    planned.run(&["resolve-migration", "--output", resolved.to_str().unwrap()]);
+    planned.run(&[
+        "prepare-migration",
+        "--resolved",
+        resolved.join("context.json").to_str().unwrap(),
+        "--output",
+        plan.to_str().unwrap(),
+    ]);
+
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(plan.join("packages.json")).unwrap()).unwrap();
+    assert_eq!(rows.len(), 6);
+    for row in rows {
+        let action = tempfile::tempdir().unwrap();
+        let package = row["package"].as_str().unwrap();
+        let emit_to = outputs.join(row["output"].as_str().unwrap());
+        std::fs::create_dir_all(emit_to.parent().unwrap()).unwrap();
+        copy_dir(&planned.ws.join(package), &action.path().join(package));
+        if package == "app" {
+            std::fs::remove_dir_all(action.path().join("app/nested")).unwrap();
+        }
+        for marker in row["markers"].as_array().unwrap() {
+            let path = marker.as_str().unwrap();
+            write(
+                &action.path().join(path),
+                &std::fs::read_to_string(planned.ws.join(path)).unwrap(),
+            );
+        }
+        let package_plan = plan.join(row["plan"].as_str().unwrap());
+        let out = planned.output_in(
+            action.path(),
+            &[
+                "emit-package",
+                "--plan",
+                package_plan.to_str().unwrap(),
+                "--output",
+                emit_to.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{package}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if package == "app" {
+            let warnings = String::from_utf8_lossy(&out.stderr);
+            assert!(warnings.contains("//extra:NOTE"), "{warnings}");
+            assert!(warnings.contains("//app/nested:README"), "{warnings}");
+        }
+        assert_eq!(
+            std::fs::read(&emit_to).unwrap(),
+            std::fs::read(conventional.ws.join(row["output"].as_str().unwrap())).unwrap(),
+            "{package}",
+        );
+    }
+    planned.run(&[
+        "finish-migration",
+        "--plan",
+        plan.join("finish.json").to_str().unwrap(),
+        "--packages",
+        outputs.to_str().unwrap(),
+        "--output-root",
+        planned.ws.to_str().unwrap(),
+    ]);
+    for path in ["Cargo.lock", "packages.bzl", "buckal.snap"] {
+        assert_eq!(
+            std::fs::read(planned.ws.join(path)).unwrap(),
+            std::fs::read(conventional.ws.join(path)).unwrap(),
+            "{path}",
+        );
+    }
+}
+
+#[test]
+fn test_preparing_one_package_source_addition_keeps_other_package_plans() {
+    let f = fixture();
+    let resolved = f._dir.path().join("resolved");
+    let before = f._dir.path().join("before");
+    let after = f._dir.path().join("after");
+    f.run(&["resolve-migration", "--output", resolved.to_str().unwrap()]);
+    for destination in [&before, &after] {
+        f.run(&[
+            "prepare-migration",
+            "--resolved",
+            resolved.join("context.json").to_str().unwrap(),
+            "--output",
+            destination.to_str().unwrap(),
+        ]);
+        if destination == &before {
+            write(&f.ws.join("shared/src/added_module.rs"), "");
+        }
+    }
+    let roster = std::fs::read(before.join("packages.json")).unwrap();
+    assert_eq!(roster, std::fs::read(after.join("packages.json")).unwrap());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&roster).unwrap();
+    for row in rows {
+        let path = row["plan"].as_str().unwrap();
+        assert_eq!(
+            std::fs::read(before.join(path)).unwrap(),
+            std::fs::read(after.join(path)).unwrap(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn test_prepared_migration_refuses_a_mapping_below_a_file_in_a_nested_buck_package() {
+    let f = fixture();
+    write(&f.ws.join("app/nested/BUCK"), "# nested Buck package\n");
+    write(&f.ws.join("app/nested/data"), "existing file\n");
+    write(
+        &f.ws.join("buckal.toml"),
+        &format!(
+            "{BUCKAL_TOML}\n[fixups.app.mapped_srcs]\n\"//extra:source\" = \"nested/data/child\"\n"
+        ),
+    );
+    let expected =
+        "`app/nested/data/child` is below `app/nested/data`, a file of the package's own sources";
+    let conventional = f.output(&["migrate", "--no-cache"]);
+    let conventional_stderr = String::from_utf8_lossy(&conventional.stderr);
+    assert!(!conventional.status.success(), "{conventional_stderr}");
+    assert!(
+        conventional_stderr.contains(expected),
+        "{conventional_stderr}"
+    );
+
+    let resolved = f._dir.path().join("resolved");
+    let plan = f._dir.path().join("plan");
+    f.run(&["resolve-migration", "--output", resolved.to_str().unwrap()]);
+    let prepared = f.output(&[
+        "prepare-migration",
+        "--resolved",
+        resolved.join("context.json").to_str().unwrap(),
+        "--output",
+        plan.to_str().unwrap(),
+    ]);
+    let prepared_stderr = String::from_utf8_lossy(&prepared.stderr);
+    assert!(!prepared.status.success(), "{prepared_stderr}");
+    assert!(prepared_stderr.contains(expected), "{prepared_stderr}");
+    assert!(!plan.exists());
+}

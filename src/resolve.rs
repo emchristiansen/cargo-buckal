@@ -585,25 +585,31 @@ impl BuckalResolve {
 /// Replace the workspace root in every package id of `value` (strings and object
 /// keys) by `($WORKSPACE)`, as [`PackageIdExt::canonicalize`] does.
 fn canonicalize_package_ids(value: &mut serde_json::Value, workspace_root: &Utf8PathBuf) {
-    let canonical = |text: &str| {
-        PackageId {
+    map_package_ids(value, &|id| id.canonicalize(workspace_root));
+}
+
+pub(crate) fn map_package_ids(
+    value: &mut serde_json::Value,
+    map: &impl Fn(&PackageId) -> PackageId,
+) {
+    let rewrite = |text: &str| {
+        map(&PackageId {
             repr: text.to_owned(),
-        }
-        .canonicalize(workspace_root)
+        })
         .repr
     };
     match value {
-        serde_json::Value::String(text) => *text = canonical(text),
+        serde_json::Value::String(text) => *text = rewrite(text),
         serde_json::Value::Array(items) => {
             for item in items {
-                canonicalize_package_ids(item, workspace_root);
+                map_package_ids(item, map);
             }
         }
-        serde_json::Value::Object(map) => {
-            let entries = std::mem::take(map);
+        serde_json::Value::Object(object) => {
+            let entries = std::mem::take(object);
             for (key, mut item) in entries {
-                canonicalize_package_ids(&mut item, workspace_root);
-                map.insert(canonical(&key), item);
+                map_package_ids(&mut item, map);
+                object.insert(rewrite(&key), item);
             }
         }
         _ => {}
