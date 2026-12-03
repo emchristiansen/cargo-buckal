@@ -53,6 +53,18 @@ pub enum BuckalSubCommands {
     /// Migrate existing Cargo packages to Buck2
     Migrate(crate::commands::migrate::MigrateArgs),
 
+    /// Resolve the workspace with Cargo once.
+    ResolveMigration(crate::commands::migration_plan::ResolveMigrationArgs),
+
+    /// Prepare independent BUCK generation actions from a resolved workspace.
+    PrepareMigration(crate::commands::migration_plan::PrepareMigrationArgs),
+
+    /// Emit one package BUCK file using a prepared Cargo resolution.
+    EmitPackage(crate::commands::migration_plan::EmitPackageArgs),
+
+    /// Apply the emitted package files and finalize workspace outputs.
+    FinishMigration(crate::commands::migration_plan::FinishMigrationArgs),
+
     /// Create a new package
     New(crate::commands::new::NewArgs),
 
@@ -93,6 +105,18 @@ impl Cli {
                         BuckalSubCommands::Login(args) => commands::login::execute(args),
                         BuckalSubCommands::Logout(args) => commands::logout::execute(args),
                         BuckalSubCommands::Migrate(args) => commands::migrate::execute(args),
+                        BuckalSubCommands::ResolveMigration(args) => {
+                            commands::migration_plan::resolve(args)
+                        }
+                        BuckalSubCommands::PrepareMigration(args) => {
+                            commands::migration_plan::prepare(args)
+                        }
+                        BuckalSubCommands::EmitPackage(args) => {
+                            commands::migration_plan::emit(args)
+                        }
+                        BuckalSubCommands::FinishMigration(args) => {
+                            commands::migration_plan::finish(args)
+                        }
                         BuckalSubCommands::New(args) => commands::new::execute(args),
                         BuckalSubCommands::Patch(args) => commands::patch::execute(args),
                         BuckalSubCommands::Push(args) => commands::push::execute(args),

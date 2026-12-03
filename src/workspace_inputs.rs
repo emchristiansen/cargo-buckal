@@ -26,7 +26,7 @@ use crate::{
 
 /// What one package's build-script runs get: the package's workspace-relative
 /// directory and the inputs, `{workspace-relative path: label}`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceInputs {
     pub package_path: String,
     pub inputs: BTreeMap<String, String>,

@@ -244,19 +244,6 @@ impl BuckalChange {
         let path_package = vendored_path_package_dir(&node.package_id, &ctx.workspace_root);
         let whole = is_third_party_pkg || path_package.is_some();
 
-        // Vendor package sources
-        let vendor_dir = if let Some(dir) = &path_package {
-            get_buck2_root()
-                .map(|root| root.join(dir))
-                .unwrap_or_exit_ctx("failed to get vendor directory")
-        } else if !is_third_party_pkg {
-            node.manifest_path.parent().unwrap().to_owned()
-        } else {
-            get_buck2_root()
-                .and_then(|root| Ok(root.join(generated_package_dir(node)?)))
-                .unwrap_or_exit_ctx("failed to get vendor directory")
-        };
-
         // Generate BUCK rules
         let mut buck_rules = if path_package.is_some() {
             super::rules::vendored_path_package_rules(buckify_root_node(node, ctx), node, ctx)
@@ -275,7 +262,7 @@ impl BuckalChange {
         }
 
         // Patch BUCK Rules
-        let buck_path = vendor_dir.join("BUCK");
+        let buck_path = package_output_path(ctx, node);
         let fixup_flags = FixupFlags {
             current: ctx
                 .repo_config
@@ -335,7 +322,7 @@ impl BuckalChange {
                 }
             }
             // The workspace-root rules spliced into this file later.
-            let reserved = if vendor_dir == ctx.workspace_root {
+            let reserved = if buck_path.parent() == Some(ctx.workspace_root.as_path()) {
                 root_owned_names(ctx)
             } else {
                 Vec::new()
@@ -352,6 +339,23 @@ impl BuckalChange {
         buck_content = cross::patch_rust_test_target_compatible_with(buck_content);
         (buck_path, buck_content, exports_workspace)
     }
+}
+
+pub(crate) fn package_output_path(ctx: &BuckalContext, node: &BuckalNode) -> Utf8PathBuf {
+    let path_package = vendored_path_package_dir(&node.package_id, &ctx.workspace_root);
+    let is_third_party_pkg = is_third_party(node);
+    let vendor_dir = if let Some(dir) = &path_package {
+        get_buck2_root()
+            .map(|root| root.join(dir))
+            .unwrap_or_exit_ctx("failed to get vendor directory")
+    } else if !is_third_party_pkg {
+        node.manifest_path.parent().unwrap().to_owned()
+    } else {
+        get_buck2_root()
+            .and_then(|root| Ok(root.join(generated_package_dir(node)?)))
+            .unwrap_or_exit_ctx("failed to get vendor directory")
+    };
+    vendor_dir.join("BUCK")
 }
 
 /// The project-relative directory in which [`BuckalChange::apply`] writes the

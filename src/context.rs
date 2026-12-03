@@ -107,7 +107,13 @@ fn standalone_source_requests(
 
 impl BuckalContext {
     pub fn new(manifest_path: Option<String>) -> Self {
-        let mut repo_config = RepoConfig::load();
+        let mut context = Self::resolve(manifest_path);
+        context.bind_workspace_files();
+        context
+    }
+
+    pub(crate) fn resolve(manifest_path: Option<String>) -> Self {
+        let repo_config = RepoConfig::load();
         let metadata = |features: &[String]| {
             let mut metadata_command = MetadataCommand::new();
             if let Some(manifest) = manifest_path.as_deref() {
@@ -545,12 +551,35 @@ impl BuckalContext {
             }
         }
 
-        let inputs = resolve_workspace_inputs(
-            &mut repo_config,
-            &resolve,
-            &cargo_metadata.workspace_root,
-            &buck2_root,
+        Self {
+            standalone_source_requests: Default::default(),
+            buck2_root: Some(buck2_root),
+            root,
+            resolve,
+            workspace_members,
+            host_platform_differences,
+            host_platform_difference_digests,
+            buildscript_inputs: Default::default(),
+            wasm_modules,
+            declared_test_env,
+            workspace_root: cargo_metadata.workspace_root.clone(),
             workspace_inherit,
+            no_merge: false,
+            repo_config,
+        }
+    }
+
+    pub(crate) fn bind_workspace_files(&mut self) {
+        let buck2_root = self
+            .buck2_root
+            .as_ref()
+            .expect("resolution has a Buck2 project");
+        let inputs = resolve_workspace_inputs(
+            &mut self.repo_config,
+            &self.resolve,
+            &self.workspace_root,
+            buck2_root,
+            self.workspace_inherit,
         )
         .unwrap_or_else(|error| {
             buckal_error!(format!("{error:#}"));
@@ -559,29 +588,12 @@ impl BuckalContext {
         for note in &inputs.notes {
             buckal_warn!(note.clone());
         }
-
-        let standalone_source_requests = standalone_source_requests(&resolve, &buck2_root)
+        self.buildscript_inputs = inputs.by_package;
+        self.standalone_source_requests = standalone_source_requests(&self.resolve, buck2_root)
             .unwrap_or_else(|error| {
                 buckal_error!(error);
                 std::process::exit(1);
             });
-
-        Self {
-            standalone_source_requests,
-            buck2_root: Some(buck2_root),
-            root,
-            resolve,
-            workspace_members,
-            host_platform_differences,
-            host_platform_difference_digests,
-            buildscript_inputs: inputs.by_package,
-            wasm_modules,
-            declared_test_env,
-            workspace_root: cargo_metadata.workspace_root.clone(),
-            workspace_inherit,
-            no_merge: false,
-            repo_config,
-        }
     }
 
     /// The cache recording this generation: the packages' fingerprints, the

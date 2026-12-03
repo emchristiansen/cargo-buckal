@@ -6,6 +6,7 @@ pub mod init;
 pub mod login;
 pub mod logout;
 pub mod migrate;
+pub mod migration_plan;
 pub mod new;
 pub mod patch;
 pub mod push;

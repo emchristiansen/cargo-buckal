@@ -46,6 +46,21 @@ cargo buckal migrate --init <repo_root>
 
 This is equivalent to running `cargo buckal init --repo` at `<repo_root>` followed by `cargo buckal migrate` in the current directory.
 
+### Run migration as separate build actions
+
+The four migration commands accept the same repository inputs as a fresh migration, staged under disposable project roots.
+
+1. `resolve-migration --output DIR [--manifest-path Cargo.toml]` runs Cargo resolution over the manifests, lockfile, configuration, and target-discovery files.
+   Its `context.json` records the resolved graph with project-relative paths, and its `Cargo.lock` is the lockfile Cargo resolved.
+2. `prepare-migration --resolved DIR/context.json --output PLAN` reads the projected workspace to expand build-script file selectors, look up source owners, and read previous generation records.
+   Its `packages.json` gives each package's plan path relative to `PLAN`, output path relative to the project, optional source directory relative to the project, and file markers for package boundaries and outside source references.
+3. `emit-package --plan PLAN/packages/<key>.json --output BUCK` writes one package file under the caller's output path.
+   Run it from a project root with the package's projected sources and the markers named in its roster entry, using the same pinned tools and Cargo home as resolution.
+4. `finish-migration --plan PLAN/finish.json --packages OUTPUTS --output-root PROJECT` installs the emitted files from their project-relative paths under `OUTPUTS` and writes the shared workspace outputs.
+   Run it from the projected project root with the resolved lockfile staged in its workspace.
+
+These commands support fresh generation with the ordinary handwritten BUCK preservation rules.
+
 ## Supported platforms
 
 Platform-aware dependency mapping and bundled sample platforms currently target these Rust tier-1 host triples:
