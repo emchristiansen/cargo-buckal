@@ -6342,6 +6342,96 @@ fn test_a_standalone_universe_generates_beside_the_root() {
 }
 
 #[test]
+fn test_resolve_reports_the_standalone_workspaces_declared_project_paths() {
+    let f = fixture();
+    let workspace = "guests/guest";
+    let manifest_path = "guests/guest/Cargo.toml";
+    let config = f.ws.join(workspace).join("buckal.toml");
+    let runner = f.ws.join(workspace).join("runner/Cargo.toml");
+    write(
+        &f.ws.join(manifest_path),
+        r#"[workspace]
+resolver = "2"
+members = ["runner"]
+
+[workspace.dependencies]
+shared = { path = "../../shared" }
+"#,
+    );
+    let runner_with_target = |path: &str| {
+        manifest(
+            "runner",
+            &format!("[lib]\npath = {path:?}\n[dependencies]\nshared.workspace = true\n"),
+        )
+    };
+    write(&runner, &runner_with_target("../../../extra/src/lib.rs"));
+    write(&config, "ignore_tests = false\n");
+
+    let resolve = |name, standalone| {
+        let output = f._dir.path().join(name);
+        let mut args = vec!["resolve-migration", "--output", output.to_str().unwrap()];
+        if standalone {
+            args.extend(["--manifest-path", manifest_path]);
+        }
+        f.run(&args);
+        assert!(output.join("context.json").is_file());
+        assert!(output.join("Cargo.lock").is_file());
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(output.join("workspace-scope.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        resolve("standalone", true),
+        serde_json::json!({
+            "package_roots": [workspace, "guests/guest/runner", "shared"],
+            "target_paths": ["extra/src/lib.rs", "shared/src/lib.rs"],
+            "partitionable": true,
+        })
+    );
+    let root = resolve("root", false);
+    assert_eq!(root["partitionable"], false);
+    assert!(
+        root["package_roots"]
+            .as_array()
+            .unwrap()
+            .contains(&"sdk".into())
+    );
+
+    for (name, policy) in [
+        (
+            "mapped",
+            "[fixups.runner.mapped_srcs]\n\":other\" = \"other\"\n",
+        ),
+        ("export", "[fixups.runner]\nexport_files = [\"other\"]\n"),
+        (
+            "build",
+            "[fixups.runner.buildscript.build]\nextra_srcs = [\"other\"]\n",
+        ),
+        (
+            "run",
+            "[fixups.runner.buildscript.run]\ninputs = [\"other\"]\n",
+        ),
+        (
+            "tables",
+            "[package_macro]\nbzl = \"//:inputs.bzl\"\nfunction = \"inputs\"\ntables = \"guest_tables.bzl\"\nfirst_party = true\n",
+        ),
+    ] {
+        write(&config, policy);
+        assert_eq!(resolve(name, true)["partitionable"], false, "{name}");
+    }
+    write(&config, "ignore_tests = false\n");
+    write(&f._dir.path().join("outside.rs"), "");
+    write(&runner, &runner_with_target("../../../../outside.rs"));
+    let outside = resolve("outside-target", true);
+    assert_eq!(outside["partitionable"], false);
+    assert_eq!(
+        outside["target_paths"],
+        serde_json::json!(["shared/src/lib.rs"])
+    );
+}
+
+#[test]
 fn test_a_standalone_universe_compiles_project_packages_from_their_owners() {
     let f = fixture();
     // The universe depends on the root workspace's `shared` by path, and its own
