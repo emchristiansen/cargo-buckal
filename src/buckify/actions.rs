@@ -17,8 +17,11 @@ use crate::{
 };
 
 use super::{
-    buckify_dep_node, buckify_root_node, cross, gen_buck_content, gen_buck_content_preserving,
-    rules::{MANIFEST_EXPORT, build_script_names, fixup_set_contributions},
+    buckify_dep_node, cross, gen_buck_content, gen_buck_content_preserving,
+    rules::{
+        MANIFEST_EXPORT, TestEnvDeclaration, buckify_root_node_with_test_env, build_script_names,
+        fixup_set_contributions,
+    },
     tables::TablesPlan,
     windows,
 };
@@ -52,7 +55,8 @@ impl BuckalChange {
                             format!("{} v{}", node.name, node.version)
                         );
 
-                        let (path, content, exported_workspace) = self.emit_package(ctx, node);
+                        let (path, content, exported_workspace) =
+                            self.emit_package(ctx, node, None);
                         workspace_emitted |= exported_workspace;
                         writes.push((path, content));
                     }
@@ -237,6 +241,7 @@ impl BuckalChange {
         &self,
         ctx: &BuckalContext,
         node: &BuckalNode,
+        declarations: Option<&[TestEnvDeclaration]>,
     ) -> (Utf8PathBuf, String, bool) {
         let is_third_party_pkg = is_third_party(node);
         // A path package a standalone universe generates into its
@@ -245,10 +250,13 @@ impl BuckalChange {
         let whole = is_third_party_pkg || path_package.is_some();
 
         // Generate BUCK rules
-        let mut buck_rules = if path_package.is_some() {
-            super::rules::vendored_path_package_rules(buckify_root_node(node, ctx), node, ctx)
-        } else if !is_third_party_pkg {
-            buckify_root_node(node, ctx)
+        let mut buck_rules = if !is_third_party_pkg || path_package.is_some() {
+            let rules = buckify_root_node_with_test_env(node, ctx, declarations);
+            if path_package.is_some() {
+                super::rules::vendored_path_package_rules(rules, node, ctx)
+            } else {
+                rules
+            }
         } else {
             buckify_dep_node(node, ctx)
         };

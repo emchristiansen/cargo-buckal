@@ -4526,7 +4526,7 @@ fn test_wasm_feature_variant_and_sha256_witness_through_test_env() {
     let f = fixture();
     write(
         &f.ws.join("Cargo.toml"),
-        "[workspace]\nresolver = \"2\"\nmembers = [\"module\", \"d\", \"testkit\", \"reader\"]\n",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"module\", \"d\", \"testkit\", \"bridge\", \"reader\"]\n",
     );
     write(
         &f.ws.join("module/Cargo.toml"),
@@ -4552,14 +4552,21 @@ fn test_wasm_feature_variant_and_sha256_witness_through_test_env() {
         ),
     );
     write(
+        &f.ws.join("bridge/Cargo.toml"),
+        &manifest(
+            "bridge",
+            "[dependencies]\ntestkit = { path = \"../testkit\" }\n",
+        ),
+    );
+    write(
         &f.ws.join("reader/Cargo.toml"),
         &manifest(
             "reader",
-            "[dev-dependencies]\ntestkit = { path = \"../testkit\" }\n",
+            "[dev-dependencies]\nbridge = { path = \"../bridge\" }\n",
         ),
     );
     write(&f.ws.join("reader/tests/it.rs"), "");
-    for name in ["module", "d", "testkit", "reader"] {
+    for name in ["module", "d", "testkit", "bridge", "reader"] {
         write(&f.ws.join(name).join("src/lib.rs"), "");
     }
     let platform = "root//buck2/platforms/wasm:wasm32_unknown_unknown";
@@ -4633,6 +4640,58 @@ fn test_wasm_feature_variant_and_sha256_witness_through_test_env() {
     f.migrate(&["--no-cache"]);
     assert_eq!(f.buck("module"), module);
     assert_eq!(f.buck("reader"), reader);
+
+    let resolved = f._dir.path().join("resolved");
+    let plan = f._dir.path().join("plan");
+    f.run(&["resolve-migration", "--output", resolved.to_str().unwrap()]);
+    f.run(&[
+        "prepare-migration",
+        "--resolved",
+        resolved.join("context.json").to_str().unwrap(),
+        "--output",
+        plan.to_str().unwrap(),
+    ]);
+    let roster: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(plan.join("packages.json")).unwrap()).unwrap();
+    let reader_plan = plan.join(
+        roster
+            .iter()
+            .find(|package| package["package"] == "reader")
+            .unwrap()["plan"]
+            .as_str()
+            .unwrap(),
+    );
+    let prepared: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&reader_plan).unwrap()).unwrap();
+    let nodes = prepared["context"]["nodes"].as_array().unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node["node"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["bridge", "reader"],
+    );
+    assert_eq!(prepared["declarations"][0]["reader"], "testkit");
+    let action = tempfile::tempdir().unwrap();
+    copy_dir(&f.ws.join("reader"), &action.path().join("reader"));
+    write(&action.path().join(".buckconfig"), "[cells]\nroot = .\n");
+    let emitted = action.path().join("emitted");
+    let output = f.output_in(
+        action.path(),
+        &[
+            "emit-package",
+            "--plan",
+            reader_plan.to_str().unwrap(),
+            "--output",
+            emitted.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(emitted).unwrap(), reader);
 
     // A variant the package does not declare is refused.
     write(
