@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     buckify::{TestEnvDeclaration, package_output_path, test_env_declarations},
     cache::{BuckalCache, BuckalChange, PackageIdExt, PackageTablesRecord},
-    config::{PackageFixup, RepoConfig},
+    config::{BuildscriptRunEntry, PackageFixup, RepoConfig},
     context::BuckalContext,
     resolve::{BuckalDep, BuckalNode, BuckalResolve, NodeKind, map_package_ids},
     universe::{self, Universe},
@@ -26,7 +26,7 @@ use crate::{
 
 #[derive(Debug, Parser)]
 pub struct ResolveMigrationArgs {
-    /// Write the portable Cargo resolution and resolved lock here.
+    /// Write the portable Cargo resolution, resolved lock and workspace scope here.
     #[arg(long)]
     pub output: Utf8PathBuf,
     #[arg(long)]
@@ -72,6 +72,87 @@ struct PackageOutput {
     output: Utf8PathBuf,
     package: Option<Utf8PathBuf>,
     markers: BTreeSet<Utf8PathBuf>,
+}
+
+/// The resolved first-party Cargo paths of this universe.
+/// Only a partitionable scope can select inputs outside the resolution action.
+#[derive(Serialize)]
+struct WorkspaceScope {
+    package_roots: Vec<String>,
+    target_paths: Vec<String>,
+    partitionable: bool,
+}
+
+impl WorkspaceScope {
+    fn of(ctx: &BuckalContext, universe: &Universe) -> Result<Self> {
+        let project = ctx
+            .buck2_root
+            .as_ref()
+            .context("generation has no project root")?;
+        let real_project = project.canonicalize_utf8().ok();
+        let config = &ctx.repo_config;
+        let standalone = matches!(universe, Universe::Standalone { .. });
+        let mut partitionable = standalone
+            && config.package_macro.tables.is_none()
+            && !config.fixups.values().any(|fixup| {
+                !fixup.mapped_srcs.is_empty()
+                    || !fixup.export_files.is_empty()
+                    || !fixup.buildscript.build.extra_srcs.is_empty()
+                    || matches!(&fixup.buildscript.run, Some(BuildscriptRunEntry::Table(run)) if !run.inputs.is_empty())
+            });
+        let mut roots = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        let mut record = |set: &mut BTreeSet<String>, path: Option<&Utf8Path>| {
+            if let Some(path) = path.filter(|path| !path.as_str().is_empty()) {
+                set.insert(path.as_str().to_owned());
+            } else {
+                partitionable = false;
+            }
+        };
+        let relative = |path| scope_path(path, project, real_project.as_deref());
+        if standalone {
+            record(&mut roots, relative(&ctx.workspace_root).as_deref());
+        }
+        let mut outside_package = false;
+        for node in ctx.resolve.nodes() {
+            match &node.kind {
+                NodeKind::FirstParty { .. } => {
+                    let manifest = relative(&node.manifest_path);
+                    record(&mut roots, manifest.as_deref().and_then(Utf8Path::parent));
+                    for target in &node.targets {
+                        record(&mut targets, relative(&target.src_path).as_deref());
+                    }
+                }
+                NodeKind::ThirdParty => outside_package |= node.source.is_none(),
+            }
+        }
+        Ok(Self {
+            package_roots: roots.into_iter().collect(),
+            target_paths: targets.into_iter().collect(),
+            partitionable: partitionable
+                && !outside_package
+                && ctx.workspace_root == project.join(universe.config_dir()),
+        })
+    }
+}
+
+fn scope_path(
+    path: &Utf8Path,
+    project: &Utf8Path,
+    real_project: Option<&Utf8Path>,
+) -> Option<Utf8PathBuf> {
+    let relative = crate::buckify::normalize(path.strip_prefix(project).ok()?);
+    if relative.as_str().contains('\\')
+        || !relative
+            .components()
+            .all(|part| matches!(part, Utf8Component::Normal(_)))
+    {
+        return None;
+    }
+    // Cargo leaves `..` in explicit target paths; aliases must not turn their
+    // lexical normalization into another file or a path outside the project.
+    let real = path.canonicalize_utf8().ok()?;
+    (real == real_project?.join(&relative)).then_some(relative)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -426,6 +507,7 @@ fn resolve_plan(args: &ResolveMigrationArgs) -> Result<()> {
     ensure_prerequisites()?;
     universe::select(args.manifest_path.as_deref())?;
     let context = BuckalContext::resolve(args.manifest_path.clone());
+    let scope = WorkspaceScope::of(&context, universe::selected())?;
     fs::create_dir(&args.output)?;
     write_json(
         &args.output.join("context.json"),
@@ -435,6 +517,7 @@ fn resolve_plan(args: &ResolveMigrationArgs) -> Result<()> {
         context.workspace_root.join("Cargo.lock"),
         args.output.join("Cargo.lock"),
     )?;
+    write_json(&args.output.join("workspace-scope.json"), &scope)?;
     Ok(())
 }
 
