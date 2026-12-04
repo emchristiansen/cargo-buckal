@@ -293,7 +293,15 @@ fn buckify_dep_node_targets(node: &BuckalNode, ctx: &BuckalContext) -> Vec<Rule>
 
 /// Buckifies workspace package into a list of BUCK rules, including rules for all targets (bin, lib, test) and handling build scripts if present.
 pub fn buckify_root_node(node: &BuckalNode, ctx: &BuckalContext) -> Vec<Rule> {
-    let mut rules = buckify_root_node_targets(node, ctx);
+    buckify_root_node_with_test_env(node, ctx, None)
+}
+
+pub(crate) fn buckify_root_node_with_test_env(
+    node: &BuckalNode,
+    ctx: &BuckalContext,
+    declarations: Option<&[TestEnvDeclaration]>,
+) -> Vec<Rule> {
+    let mut rules = buckify_root_node_targets(node, ctx, declarations);
     if crate::buckify::actions::vendored_path_package_dir(&node.package_id, &ctx.workspace_root)
         .is_none()
     {
@@ -365,7 +373,11 @@ fn first_party_package_macro(ctx: &BuckalContext) -> Option<Rule> {
 }
 
 /// [`buckify_root_node`]'s rules for the package's targets.
-fn buckify_root_node_targets(node: &BuckalNode, ctx: &BuckalContext) -> Vec<Rule> {
+fn buckify_root_node_targets(
+    node: &BuckalNode,
+    ctx: &BuckalContext,
+    declarations: Option<&[TestEnvDeclaration]>,
+) -> Vec<Rule> {
     if is_proc_macro_built_nowhere(node, ctx) {
         return Vec::new();
     }
@@ -754,7 +766,7 @@ fn buckify_root_node_targets(node: &BuckalNode, ctx: &BuckalContext) -> Vec<Rule
     }
 
     apply_fixups(&mut buck_rules, node, ctx);
-    if let Err(error) = apply_declared_test_env(&mut buck_rules, node, ctx) {
+    if let Err(error) = apply_declared_test_env(&mut buck_rules, node, ctx, declarations) {
         buckal_error!("{:#}", error);
         std::process::exit(1);
     }
@@ -1264,21 +1276,20 @@ fn wasm_test_rules(
     rules
 }
 
-/// Give every test of `node` the `[package.metadata.buck2.test-env]` variables its
-/// dependency closure declares (the package itself, its dependencies and
-/// dev-dependencies, and their dependencies): `VAR = { wasm = "<package>" }` becomes
-/// `run_env` `VAR = "$(location //<module dir>:lib-wasm-wasm32[cdylib])"`, a
-/// variant's (`variant = "<name>"`) `lib-wasm-wasm32.<name>`, and `wasm_sha256`
-/// instead of `wasm` the module's witness `<alias>-sha256`. A module that `[wasm]
-/// packages` does not build, two declarations of one variable with different
-/// values, and a variable the test's `run_env` already sets are refused.
-fn apply_declared_test_env(
-    rules: &mut [Rule],
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct TestEnvDeclaration {
+    reader: String,
+    variables: std::collections::BTreeMap<String, crate::wasm::TestEnvValue>,
+}
+
+/// Collect a package's own declarations, those of direct normal and dev dependencies,
+/// and those reachable from the direct dependencies by normal edges.
+pub(crate) fn test_env_declarations(
     node: &BuckalNode,
     ctx: &BuckalContext,
-) -> anyhow::Result<()> {
-    if ctx.declared_test_env.is_empty() || !rules.iter().any(|r| matches!(r, Rule::RustTest(_))) {
-        return Ok(());
+) -> Vec<TestEnvDeclaration> {
+    if ctx.declared_test_env.is_empty() {
+        return Vec::new();
     }
     let mut reached = std::collections::BTreeSet::from([node.package_id.clone()]);
     let mut pending: Vec<&cargo_metadata::PackageId> = Vec::new();
@@ -1315,18 +1326,42 @@ fn apply_declared_test_env(
             }
         }
     }
+    reached
+        .into_iter()
+        .filter_map(|id| {
+            let variables = ctx.declared_test_env.get(&id)?.clone();
+            let reader = ctx
+                .resolve
+                .get(&id)
+                .map_or(id.repr, |node| node.name.clone());
+            Some(TestEnvDeclaration { reader, variables })
+        })
+        .collect()
+}
+
+/// Give every Rust test the WASM variables its dependencies declare.
+/// Conflicting declarations, missing WASM modules, and existing bindings are errors.
+fn apply_declared_test_env(
+    rules: &mut [Rule],
+    node: &BuckalNode,
+    ctx: &BuckalContext,
+    declarations: Option<&[TestEnvDeclaration]>,
+) -> anyhow::Result<()> {
+    if !rules.iter().any(|r| matches!(r, Rule::RustTest(_))) {
+        return Ok(());
+    }
+    let collected;
+    let declarations = match declarations {
+        Some(declarations) => declarations,
+        None => {
+            collected = test_env_declarations(node, ctx);
+            &collected
+        }
+    };
     let tested = &node.name;
     let mut values: std::collections::BTreeMap<String, (String, String)> = Default::default();
-    for id in &reached {
-        let Some(declared) = ctx.declared_test_env.get(id) else {
-            continue;
-        };
-        let reader = ctx
-            .resolve
-            .nodes()
-            .find(|n| &n.package_id == id)
-            .map_or(id.repr.clone(), |n| n.name.clone());
-        for (variable, declared_value) in declared {
+    for TestEnvDeclaration { reader, variables } in declarations {
+        for (variable, declared_value) in variables {
             let where_ = format!("`{tested}`: `{variable}`, declared by `{reader}`");
             let module = &declared_value.module;
             let Some(dir) = ctx.wasm_modules.get(module) else {

@@ -13,7 +13,7 @@ use daggy::Walker;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    buckify::package_output_path,
+    buckify::{TestEnvDeclaration, package_output_path, test_env_declarations},
     cache::{BuckalCache, BuckalChange, PackageIdExt, PackageTablesRecord},
     config::{PackageFixup, RepoConfig},
     context::BuckalContext,
@@ -77,6 +77,7 @@ struct PackageOutput {
 #[derive(Deserialize, Serialize)]
 struct PackagePlan {
     context: PlannedContext,
+    declarations: Vec<TestEnvDeclaration>,
     package: PackageId,
     fixup_flags: Option<Vec<String>>,
     fixup: Option<PackageFixup>,
@@ -183,6 +184,8 @@ fn in_project(path: &Utf8Path, root: &Utf8Path) -> Utf8PathBuf {
     }
 }
 
+/// Package rules read their direct dependency labels and Windows import libraries.
+/// Inherited test variables are carried separately, so they require no transitive graph here.
 fn scoped_nodes(ctx: &BuckalContext, package: &BuckalNode) -> BTreeSet<PackageId> {
     let mut needed = BTreeSet::from([package.package_id.clone()]);
     let mut pending: Vec<_> = ctx
@@ -194,15 +197,6 @@ fn scoped_nodes(ctx: &BuckalContext, package: &BuckalNode) -> BTreeSet<PackageId
     while let Some(node) = pending.pop() {
         if !needed.insert(node.package_id.clone()) {
             continue;
-        }
-        // Test environment declarations can be inherited through dependencies.
-        if !ctx.declared_test_env.is_empty() {
-            pending.extend(
-                ctx.resolve
-                    .deps_of(&node.package_id)
-                    .into_iter()
-                    .map(|(_, node)| node),
-            );
         }
         // A dependency's version patch may target an otherwise unrelated node.
         if let Some(patch) = ctx.repo_config.patch.version.get(&node.name) {
@@ -240,12 +234,15 @@ impl PlannedContext {
         let normalize = |id: &PackageId| id.canonicalize(&ctx.workspace_root);
         let scope = package.map(|package| scoped_nodes(ctx, package));
         let in_scope = |id: &PackageId| scope.as_ref().is_none_or(|scope| scope.contains(id));
-        let mut nodes = Vec::new();
-        for original in ctx
-            .resolve
-            .nodes()
-            .filter(|node| in_scope(&node.package_id))
-        {
+        let selected: Vec<_> = match &scope {
+            Some(ids) => ids
+                .iter()
+                .map(|id| ctx.resolve.get(id).expect("a selected node is resolved"))
+                .collect(),
+            None => ctx.resolve.nodes().collect(),
+        };
+        let mut nodes = Vec::with_capacity(selected.len());
+        for original in selected {
             let idx = ctx.resolve.index_map[&original.package_id];
             let mut node = original.clone();
             node.package_id = normalize(&node.package_id);
@@ -255,11 +252,14 @@ impl PlannedContext {
             }
             let mut resolution = serde_json::to_value(std::mem::take(&mut node.platform_features))?;
             map_package_ids(&mut resolution, &normalize);
+            let needs_edges =
+                package.is_none_or(|package| original.package_id == package.package_id);
             let edges = ctx
                 .resolve
                 .dag
                 .children(idx)
                 .iter(&ctx.resolve.dag)
+                .filter(|_| needs_edges)
                 .filter_map(|(edge, child)| {
                     let id = &ctx.resolve.dag[child].package_id;
                     in_scope(id).then(|| (normalize(id), ctx.resolve.dag[edge].clone()))
@@ -271,6 +271,7 @@ impl PlannedContext {
                 .get(&idx)
                 .into_iter()
                 .flatten()
+                .filter(|_| needs_edges)
                 .filter_map(|(child, edge)| {
                     let id = &ctx.resolve.dag[*child].package_id;
                     in_scope(id).then(|| (normalize(id), edge.clone()))
@@ -318,7 +319,7 @@ impl PlannedContext {
             test_env: ctx
                 .declared_test_env
                 .iter()
-                .filter(|(id, _)| in_scope(id))
+                .filter(|_| package.is_none())
                 .map(|(id, values)| (normalize(id), values.clone()))
                 .collect(),
             standalone_source_requests: ctx.standalone_source_requests.clone(),
@@ -477,6 +478,10 @@ fn prepare_plan(args: &PrepareMigrationArgs) -> Result<()> {
             &args.output.join(plan),
             &PackagePlan {
                 context: PlannedContext::of(&context, Some(node))?,
+                declarations: match node.kind {
+                    NodeKind::FirstParty { .. } => test_env_declarations(node, &context),
+                    NodeKind::ThirdParty => Vec::new(),
+                },
                 package: id,
                 fixup_flags: previous_flags
                     .as_ref()
@@ -509,6 +514,7 @@ pub fn emit(args: &EmitPackageArgs) {
 fn emit_package(args: &EmitPackageArgs) -> Result<()> {
     let PackagePlan {
         context,
+        declarations,
         package,
         fixup_flags,
         fixup,
@@ -525,7 +531,7 @@ fn emit_package(args: &EmitPackageArgs) -> Result<()> {
         previous_fixups: fixup.map(|fixup| BTreeMap::from([(node.name.clone(), fixup)])),
         ..Default::default()
     };
-    let (_, content, _) = change.emit_package(&context, node);
+    let (_, content, _) = change.emit_package(&context, node, Some(&declarations));
     fs::write(&args.output, content).with_context(|| format!("write {}", args.output))
 }
 
