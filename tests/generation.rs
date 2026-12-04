@@ -4653,14 +4653,17 @@ fn test_wasm_feature_variant_and_sha256_witness_through_test_env() {
     ]);
     let roster: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(plan.join("packages.json")).unwrap()).unwrap();
-    let reader_plan = plan.join(
-        roster
-            .iter()
-            .find(|package| package["package"] == "reader")
-            .unwrap()["plan"]
-            .as_str()
-            .unwrap(),
-    );
+    let package_plan = |name: &str| {
+        plan.join(
+            roster
+                .iter()
+                .find(|package| package["package"] == name)
+                .unwrap()["plan"]
+                .as_str()
+                .unwrap(),
+        )
+    };
+    let reader_plan = package_plan("reader");
     let prepared: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&reader_plan).unwrap()).unwrap();
     let nodes = prepared["context"]["nodes"].as_array().unwrap();
@@ -4672,26 +4675,42 @@ fn test_wasm_feature_variant_and_sha256_witness_through_test_env() {
         ["bridge", "reader"],
     );
     assert_eq!(prepared["declarations"][0]["reader"], "testkit");
-    let action = tempfile::tempdir().unwrap();
-    copy_dir(&f.ws.join("reader"), &action.path().join("reader"));
-    write(&action.path().join(".buckconfig"), "[cells]\nroot = .\n");
-    let emitted = action.path().join("emitted");
-    let output = f.output_in(
-        action.path(),
-        &[
-            "emit-package",
-            "--plan",
-            reader_plan.to_str().unwrap(),
-            "--output",
-            emitted.to_str().unwrap(),
-        ],
+    assert_eq!(
+        prepared["context"]["wasm_sha256_modules"],
+        serde_json::json!([])
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let producer_plan = package_plan("module");
+    let prepared: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&producer_plan).unwrap()).unwrap();
+    assert_eq!(
+        prepared["context"]["wasm_sha256_modules"],
+        serde_json::json!(["module.harness"])
     );
-    assert_eq!(std::fs::read_to_string(emitted).unwrap(), reader);
+    for (name, plan, expected) in [
+        ("reader", reader_plan, reader),
+        ("module", producer_plan, module),
+    ] {
+        let action = tempfile::tempdir().unwrap();
+        copy_dir(&f.ws.join(name), &action.path().join(name));
+        write(&action.path().join(".buckconfig"), "[cells]\nroot = .\n");
+        let emitted = action.path().join("emitted");
+        let output = f.output_in(
+            action.path(),
+            &[
+                "emit-package",
+                "--plan",
+                plan.to_str().unwrap(),
+                "--output",
+                emitted.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(emitted).unwrap(), expected);
+    }
 
     // A variant the package does not declare is refused.
     write(

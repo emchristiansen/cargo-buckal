@@ -104,6 +104,7 @@ struct PlannedContext {
     buildscript_inputs: BTreeMap<String, WorkspaceInputs>,
     wasm_modules: BTreeMap<String, String>,
     test_env: BTreeMap<PackageId, BTreeMap<String, TestEnvValue>>,
+    wasm_sha256_modules: BTreeSet<String>,
     standalone_source_requests: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -322,6 +323,20 @@ impl PlannedContext {
                 .filter(|_| package.is_none())
                 .map(|(id, values)| (normalize(id), values.clone()))
                 .collect(),
+            wasm_sha256_modules: ctx
+                .wasm_sha256_modules
+                .iter()
+                .filter(|module| {
+                    package.is_none_or(|package| {
+                        package
+                            .platform_features
+                            .wasm_variants
+                            .get(*module)
+                            .is_some_and(|variant| variant.root)
+                    })
+                })
+                .cloned()
+                .collect(),
             standalone_source_requests: ctx.standalone_source_requests.clone(),
         })
     }
@@ -397,6 +412,7 @@ impl PlannedContext {
             buildscript_inputs: self.buildscript_inputs,
             wasm_modules: self.wasm_modules,
             declared_test_env,
+            wasm_sha256_modules: self.wasm_sha256_modules,
             standalone_source_requests: self.standalone_source_requests,
         })
     }

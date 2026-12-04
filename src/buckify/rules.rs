@@ -1144,11 +1144,7 @@ fn wasm_variant_rules(
             // The module's SHA-256 witness, where a test-env declaration names it or
             // `[wasm] witnessed` lists it.
             let witnessed = ctx.repo_config.wasm.witnessed.contains(module)
-                || ctx
-                    .declared_test_env
-                    .values()
-                    .flat_map(|declared| declared.values())
-                    .any(|value| value.sha256 && &value.module == module);
+                || ctx.wasm_sha256_modules.contains(module);
             if witnessed {
                 variant.push(Rule::WasmSha256(crate::buck::WasmSha256 {
                     name: format!("{alias}{}", crate::wasm::SHA256_SUFFIX),
@@ -2239,6 +2235,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: None,
             resolve: empty_resolve(),
@@ -2281,6 +2278,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: None,
             resolve: empty_resolve(),
@@ -2321,6 +2319,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: None,
             resolve: empty_resolve(),
