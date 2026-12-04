@@ -627,6 +627,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: Some(root_id.clone()),
             resolve: BuckalResolve {
@@ -739,6 +740,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: None,
             resolve: BuckalResolve {
@@ -832,6 +834,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: None,
             resolve: BuckalResolve {
@@ -927,6 +930,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: None,
             resolve: BuckalResolve {

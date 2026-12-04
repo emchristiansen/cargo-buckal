@@ -57,6 +57,8 @@ pub struct BuckalContext {
     /// (`{variable: wasm package}`), where it declares one.
     pub declared_test_env:
         HashMap<PackageId, std::collections::BTreeMap<String, crate::wasm::TestEnvValue>>,
+    /// The WASM module keys whose SHA-256 files are requested by test environment declarations.
+    pub wasm_sha256_modules: std::collections::BTreeSet<String>,
     /// The root generation's packages whose sources standalone universes compile:
     /// each owner directory (relative to the Buck2 root) to the visibility of the
     /// `standalone-srcs` and `standalone-manifest` it writes there
@@ -551,6 +553,13 @@ impl BuckalContext {
             }
         }
 
+        let wasm_sha256_modules = declared_test_env
+            .values()
+            .flat_map(|declared| declared.values())
+            .filter(|value| value.sha256)
+            .map(|value| value.module.clone())
+            .collect();
+
         Self {
             standalone_source_requests: Default::default(),
             buck2_root: Some(buck2_root),
@@ -562,6 +571,7 @@ impl BuckalContext {
             buildscript_inputs: Default::default(),
             wasm_modules,
             declared_test_env,
+            wasm_sha256_modules,
             workspace_root: cargo_metadata.workspace_root.clone(),
             workspace_inherit,
             no_merge: false,
@@ -801,6 +811,7 @@ mod tests {
             buildscript_inputs: Default::default(),
             wasm_modules: Default::default(),
             declared_test_env: Default::default(),
+            wasm_sha256_modules: Default::default(),
             standalone_source_requests: Default::default(),
             root: None,
             resolve,
