@@ -4124,13 +4124,16 @@ fn test_wasm_modules_from_their_own_graph_through_generation() {
         )),
         "{module}"
     );
-    // `d` as the module's graph compiles it: `m` only, the profile without
-    // link-time optimisation; the workspace's own `d` keeps both features.
+    // The module's LTO dependency emits bitcode without linking.
+    // The ordinary workspace library keeps both features and machine code.
     let d = f.buck("d");
     let d_wasm = rule(&d, "d-wasm-module");
     assert!(d_wasm.contains("    features = [\"m\"],\n"), "{d_wasm}");
     assert!(d_wasm.contains("\"-Copt-level=s\""), "{d_wasm}");
     assert!(!d_wasm.contains("-Clto"), "{d_wasm}");
+    assert!(d_wasm.contains("-Clinker-plugin-lto"), "{d_wasm}");
+    assert!(!variant.contains("-Clinker-plugin-lto"), "{variant}");
+    assert!(!rule(&d, "d").contains("-Clinker-plugin-lto"), "{d}");
     assert!(rule(&d, "d").contains("\"o\""), "{d}");
     assert!(!f.buck("other").contains("-wasm"), "{}", f.buck("other"));
 
@@ -4322,6 +4325,10 @@ fn test_wasm_module_features_select_its_own_graph() {
         "{d}"
     );
     assert!(!rule(&d, "d").contains("\"w\""), "{d}");
+    assert!(
+        !rule(&d, "d-wasm-webmod").contains("-Clinker-plugin-lto"),
+        "{d}"
+    );
     // `opt` (outside the workspace) is in the module's graph only: its plain
     // rule builds nowhere.
     let opt = f.buck("opt");

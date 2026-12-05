@@ -662,15 +662,20 @@ pub fn resolve_modules(
         for (key, features, profile) in declaration.modules(module) {
             let graph =
                 resolve_package_graph(manifest_path, packages, module, features, profile, triple)?;
-            if !graph.contains_key(id) {
-                bail!(
-                    "`[wasm] packages`: `{key}`'s own graph does not compile its library for {triple}"
-                );
-            }
+            let module_lib = graph.get(id).with_context(|| {
+                format!("`[wasm] packages`: `{key}`'s own graph does not compile its library for {triple}")
+            })?;
+            let module_links_with_lto =
+                matches!(module_lib.profile.lto.as_str(), "true" | "fat" | "thin");
             for (pkg, lib) in graph {
                 let root = &pkg == id;
                 let (mut rustc_flags, root_flags) = profile_flags(&lib.profile)
                     .with_context(|| format!("`[wasm] packages`: `{key}`: `{pkg}`"))?;
+                // Each dependency here belongs to this module's separate library graph.
+                // With LTO the final linker consumes its bitcode, as with Cargo's OnlyBitcode.
+                if !root && module_links_with_lto {
+                    rustc_flags.push("-Clinker-plugin-lto".to_owned());
+                }
                 // The module's link-time flags go to what links it: the binary that
                 // `bin` names, or else the library itself as the cdylib.
                 let bin = match (&declaration.bin, root) {
