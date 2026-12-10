@@ -25,6 +25,20 @@ pub(crate) fn check_write(path: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// Write `content` to `path` unless the file already holds exactly these bytes.
+///
+/// A regeneration that changes nothing then writes nothing. A workspace has about a thousand generated BUCK files; writing
+/// each one unchanged costs filesystem writes (on 2026-12-10 a full run spent most of 170 s waiting on ZFS write
+/// throttling) and sends every watching Buck2 daemon a change event for every package, so the next build re-reads them
+/// all. A file that cannot be read is written as before, and the write reports any error.
+pub(crate) fn write_if_changed(path: impl AsRef<Path>, content: &str) -> io::Result<()> {
+    let path = path.as_ref();
+    match std::fs::read(path) {
+        Ok(existing) if existing == content.as_bytes() => Ok(()),
+        _ => std::fs::write(path, content),
+    }
+}
+
 /// Removal unlinks the leaf itself rather than following a leaf symlink.
 pub(crate) fn check_remove(path: impl AsRef<Path>) -> io::Result<()> {
     let path = std::path::absolute(path)?;
@@ -73,7 +87,31 @@ fn within(root: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::within;
+    use super::{within, write_if_changed};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_file_is_not_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("BUCK");
+        std::fs::write(&path, "same").unwrap();
+        // A read-only file: any write would fail, so success means nothing was written.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        write_if_changed(&path, "same").unwrap();
+        assert!(write_if_changed(&path, "different").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "same");
+    }
+
+    #[test]
+    fn a_changed_or_missing_file_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("BUCK");
+        write_if_changed(&path, "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_if_changed(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    }
 
     #[test]
     fn missing_children_below_internal_parent_are_supported() {
