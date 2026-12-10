@@ -205,7 +205,8 @@ impl BuckalChange {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).expect("Failed to create the package directory");
             }
-            std::fs::write(&path, content).expect("Failed to write BUCK file");
+            crate::generated_output::write_if_changed(&path, &content)
+                .expect("Failed to write BUCK file");
         }
         for vendor_dir in removals {
             if vendor_dir.exists() {

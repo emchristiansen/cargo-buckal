@@ -25,6 +25,51 @@ pub(crate) fn check_write(path: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// Write `content` to `path` unless the file already holds exactly these bytes.
+///
+/// A regeneration that changes nothing then writes nothing. A workspace has about a thousand generated BUCK files; writing
+/// each one unchanged costs filesystem writes (on 2026-12-10 a full run spent most of 170 s waiting on ZFS write
+/// throttling) and sends every watching Buck2 daemon a change event for every package, so the next build re-reads them
+/// all. The guarantee covers migration's outputs (the BUCK files and `buckal.snap`); `init`, `new` and the asset
+/// extraction still write their files directly.
+///
+/// Only a regular file (following a symlink) whose length equals the new content's is read, and the read is bounded to
+/// that length plus one byte to confirm end of file. Any other target, such as a FIFO, a missing file, a file of another
+/// length or one that cannot be read, takes the plain write path, and the write reports any error.
+pub(crate) fn write_if_changed(path: impl AsRef<Path>, content: &str) -> io::Result<()> {
+    let path = path.as_ref();
+    if holds_exactly(path, content.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::write(path, content)
+}
+
+/// Whether `path` is a regular file holding exactly `expected`; any doubt answers `false`.
+fn holds_exactly(path: &Path, expected: &[u8]) -> bool {
+    use std::io::Read;
+    let is_candidate = |metadata: &std::fs::Metadata| {
+        metadata.is_file() && metadata.len() == expected.len() as u64
+    };
+    // Stat before opening: opening a FIFO for reading would wait for a writer.
+    match std::fs::metadata(path) {
+        Ok(metadata) if is_candidate(&metadata) => {}
+        _ => return false,
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    match file.metadata() {
+        Ok(metadata) if is_candidate(&metadata) => {}
+        _ => return false,
+    }
+    let mut existing = vec![0; expected.len()];
+    if file.read_exact(&mut existing).is_err() || existing != expected {
+        return false;
+    }
+    let mut extra = [0u8; 1];
+    matches!(file.read(&mut extra), Ok(0))
+}
+
 /// Removal unlinks the leaf itself rather than following a leaf symlink.
 pub(crate) fn check_remove(path: impl AsRef<Path>) -> io::Result<()> {
     let path = std::path::absolute(path)?;
@@ -73,7 +118,81 @@ fn within(root: &Path, destination: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::within;
+    use super::{within, write_if_changed};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_file_is_not_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("BUCK");
+        std::fs::write(&path, "same").unwrap();
+        // An old mtime shows a rewrite even under a user that may write a read-only file.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        // A read-only file: for an unprivileged user any write fails, so success means nothing was written.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        write_if_changed(&path, "same").unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "same");
+    }
+
+    #[test]
+    fn a_larger_stale_file_is_rewritten() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("BUCK");
+        std::fs::write(&path, "same and then a stale tail").unwrap();
+        write_if_changed(&path, "same").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "same");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_target_is_written_not_read() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("BUCK");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        let reader_sender = sender.clone();
+        std::thread::spawn(move || {
+            let read = std::fs::read_to_string(&reader_path).unwrap();
+            reader_sender.send(Some(read)).unwrap();
+        });
+        let writer_path = path.clone();
+        std::thread::spawn(move || {
+            write_if_changed(&writer_path, "content").unwrap();
+            sender.send(None).unwrap();
+        });
+        // Both ends finish only if the generator writes; a generator that reads would leave both waiting.
+        let mut delivered = None;
+        for _ in 0..2 {
+            if let Some(read) = receiver.recv_timeout(Duration::from_secs(60)).unwrap() {
+                delivered = Some(read);
+            }
+        }
+        assert_eq!(delivered.as_deref(), Some("content"));
+    }
+
+    #[test]
+    fn a_changed_or_missing_file_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("BUCK");
+        write_if_changed(&path, "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_if_changed(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+    }
 
     #[test]
     fn missing_children_below_internal_parent_are_supported() {
