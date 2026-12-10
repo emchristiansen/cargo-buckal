@@ -9,15 +9,20 @@
 # --ignored test_dag`) need clones of outside repositories and are left out.
 # There is no [[regenerate]], [[check]] or [[conflict]]: nothing here is generated, and a conflict sends the entry back.
 #
-# The toolchain is the workstation's: the repository has no flake, .envrc or rust-toolchain file, and the queue's PATH
-# holds Eric's home profile, whose cargo and rustc come from the workstation's pinned nixpkgs.
-# The pin is `env -0`. The runner also asks `systemctl --user` about each stage's scope, which needs the user bus, so the
-# line receives its address and the runtime directory, and HOME for cargo's registry, as every other line's
-# landing.toml does (without them lealwit-corp's entry 12649 failed 200 times: "Failed to connect to user scope bus").
+# The toolchain: the repository has no flake, .envrc or rust-toolchain file. cargo and rustc are the workstation's,
+# from Eric's home profile on the queue's PATH (the system nixpkgs' cargo is older). That PATH has no C compiler, and
+# rustc links through `cc` (without it every build script failed: "linker `cc` not found"), so the pin adds GCC from the
+# workstation's pinned nixpkgs (the system flake registry) in front of the received PATH.
+#
+# `receives`: PATH finds nix and cargo; HOME serves nix and cargo's registry under ~/.cargo. The runner also asks
+# `systemctl --user` about each stage's scope, which needs the user bus, so the line receives its address and the
+# runtime directory, as every other line's landing.toml does (without them lealwit-corp's entry 12649 failed 200
+# times: "Failed to connect to user scope bus").
 [environment]
 receives = ["DBUS_SESSION_BUS_ADDRESS", "HOME", "PATH", "XDG_RUNTIME_DIR"]
-pin = ["env", "-0"]
+pin = ["nix", "shell", "nixpkgs#gcc", "--command", "env", "-0"]
 
+# Not retried: the unit tests are deterministic, and a failed test is a failed change.
 [test]
 run = ["cargo", "test", "--locked"]
 retried = false
