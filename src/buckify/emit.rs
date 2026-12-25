@@ -497,7 +497,7 @@ pub(super) fn emit_git_fetch(node: &BuckalNode) -> GitFetch {
     git_repo.set_query(None);
 
     let mut sub_targets = Set::new();
-    if let Some(layout) = git_checkout_layout(manifest_dir_of(node)) {
+    if let Some(layout) = node.manifest_inputs.git.clone() {
         sub_targets.extend(layout.subdir);
         sub_targets.extend(layout.workspace_manifest);
     }
@@ -510,38 +510,89 @@ pub(super) fn emit_git_fetch(node: &BuckalNode) -> GitFetch {
     }
 }
 
-/// Emit `cargo_manifest` rule for the given package
-pub(super) fn emit_cargo_manifest(node: &BuckalNode, ctx: &BuckalContext) -> CargoManifest {
-    if !is_third_party(node) && ctx.workspace_inherit {
-        let buck2_root = get_buck2_root().unwrap_or_exit_ctx("failed to get Buck2 root");
-        let workspace_root = ctx.workspace_root.to_owned();
-        let relative_path = workspace_root
-            .strip_prefix(&buck2_root)
-            .unwrap_or_exit_ctx("failed to get relative path from Buck2 root to workspace root");
-        CargoManifest {
-            name: "manifest".to_owned(),
-            vendor: get_vendor_target(),
-            workspace: format!(
-                "//{}:workspace",
-                normalize_path_for_buck(relative_path.as_str())
-            )
-            .into(),
+/// Capture the filesystem facts emission needs while Cargo's checkout is available.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ManifestInputs {
+    git: Option<GitLayout>,
+    pub(crate) workspace_package: Option<String>,
+}
+
+impl ManifestInputs {
+    pub(crate) fn read(node: &BuckalNode, root: &toml::Table) -> anyhow::Result<Self> {
+        let mut inputs = Self::default();
+        if node
+            .source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("git+"))
+        {
+            inputs.git = git_checkout_layout(manifest_dir_of(node));
+        } else if !is_third_party(node)
+            && let Some(workspace) = root.get("workspace").and_then(|w| w.get("package"))
+        {
+            let member = std::fs::read_to_string(&node.manifest_path)?.parse::<toml::Table>()?;
+            let package = member
+                .get("package")
+                .ok_or_else(|| anyhow::anyhow!("missing package table"))?;
+            inputs.workspace_package = inherited_package(package, workspace)?;
         }
-    } else {
-        let vendor = vendor_ref(node);
-        CargoManifest {
-            name: "manifest".to_owned(),
-            vendor: vendor.label,
-            workspace: vendor.workspace_manifest,
+        Ok(inputs)
+    }
+}
+
+/// Only values consumed by manifest_parse. Cargo also inherits compilation
+/// settings such as edition, which are already explicit on the Rust rules.
+fn inherited_package(
+    member: &toml::Value,
+    workspace: &toml::Value,
+) -> anyhow::Result<Option<String>> {
+    let mut package = Map::new();
+    for key in [
+        "authors",
+        "description",
+        "homepage",
+        "license",
+        "license-file",
+        "readme",
+        "repository",
+        "rust-version",
+        "version",
+    ] {
+        if member
+            .get(key)
+            .and_then(|v| v.get("workspace"))
+            .and_then(toml::Value::as_bool)
+            == Some(true)
+        {
+            let value = workspace
+                .get(key)
+                .ok_or_else(|| anyhow::anyhow!("missing workspace.package.{key}"))?;
+            package.insert(key, value);
         }
+    }
+    if package.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "[workspace.package]\n{}",
+        toml::to_string(&package)?
+    )))
+}
+
+/// Emit the package's inherited values directly. A git workspace is a
+/// subtarget of the pinned checkout, independent of the project workspace.
+pub(super) fn emit_cargo_manifest(node: &BuckalNode) -> CargoManifest {
+    let vendor = vendor_ref(node);
+    CargoManifest {
+        name: "manifest".to_owned(),
+        vendor: vendor.label,
+        workspace: vendor.workspace_manifest,
+        workspace_package: node.manifest_inputs.workspace_package.clone(),
     }
 }
 
 /// Emit `export_file` rule for the workspace Cargo.toml.
 ///
-/// Uses `mode = "reference"` so that downstream rules (e.g. `cargo_manifest`)
-/// see the real on-disk path instead of a buck-out copy. This is required for
-/// manifest_parse to resolve relative readme/license-file paths correctly.
+/// Explicit build-script workspace inputs still use the original file.
 pub(super) fn emit_export_file() -> ExportFile {
     ExportFile {
         name: "workspace".to_owned(),
@@ -839,16 +890,7 @@ pub(super) fn vendor_ref(node: &BuckalNode) -> VendorRef {
             workspace_manifest: None,
         };
     }
-    let is_git = node
-        .source
-        .as_deref()
-        .is_some_and(|source| source.starts_with("git+"));
-    let layout = if is_git {
-        git_checkout_layout(manifest_dir_of(node))
-    } else {
-        None
-    };
-    vendor_ref_for_layout(layout)
+    vendor_ref_for_layout(node.manifest_inputs.git.clone())
 }
 
 fn vendor_ref_for_layout(layout: Option<GitLayout>) -> VendorRef {
@@ -880,7 +922,7 @@ fn manifest_dir_of(node: &BuckalNode) -> &Utf8Path {
 }
 
 /// Position of a git dependency inside its Cargo checkout.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(super) struct GitLayout {
     /// Package directory relative to the repository root; `None` at the root.
     pub subdir: Option<String>,
@@ -943,6 +985,32 @@ pub(super) fn normalize_path_for_buck(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_projection_preserves_types_and_local_overrides() {
+        let workspace = toml::from_str::<toml::Value>(
+            r#"authors = ["a", "b"]
+readme = false
+version = "2.0.0"
+edition = "2024""#,
+        )
+        .unwrap();
+        let member = toml::from_str::<toml::Value>(
+            r#"version = "1.0.0"
+edition.workspace = true
+authors.workspace = true
+readme.workspace = true"#,
+        )
+        .unwrap();
+        let text = inherited_package(&member, &workspace).unwrap().unwrap();
+        let parsed = text.parse::<toml::Table>().unwrap();
+        let values = &parsed["workspace"]["package"];
+        assert_eq!(values["authors"], workspace["authors"]);
+        assert_eq!(values["readme"].as_bool(), Some(false));
+        assert!(values.get("version").is_none());
+        assert!(values.get("edition").is_none());
+        assert!(inherited_package(&workspace, &workspace).unwrap().is_none());
+    }
 
     fn write(path: &Utf8Path, content: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

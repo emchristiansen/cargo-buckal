@@ -563,6 +563,7 @@ mod tests {
             targets: vec![mock_target("root", TargetKind::Lib)],
             source: None,
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         };
 
@@ -578,6 +579,7 @@ mod tests {
             targets: vec![mock_target("foo", TargetKind::Lib)],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         };
 
@@ -593,6 +595,7 @@ mod tests {
             targets: vec![mock_target("foo", TargetKind::Lib)],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         };
 
@@ -687,6 +690,7 @@ mod tests {
             targets: vec![mock_target(name, TargetKind::Lib)],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         };
         let normal = || BuckalDepKind {
@@ -797,6 +801,7 @@ mod tests {
             targets: vec![mock_target(name, TargetKind::Lib)],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         };
         // `app` uses `json` as a normal and as a build dependency; `json` has a host variant.
@@ -888,6 +893,7 @@ mod tests {
             )],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         }
     }

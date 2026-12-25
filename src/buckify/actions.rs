@@ -261,6 +261,10 @@ impl BuckalChange {
             buckify_dep_node(node, ctx)
         };
 
+        if let Some(platform) = &ctx.repo_config.vendor_platform {
+            configure_vendor(&mut buck_rules, platform);
+        }
+
         // Export workspace manifest
         let workspace_manifest_path = ctx.workspace_root.join("Cargo.toml");
         let exports_workspace =
@@ -527,7 +531,12 @@ impl OwnedNames {
             previous_fixups.and_then(|fixups| fixups.get(&node.name)),
         ));
         Self {
-            filegroups: ["vendor".to_owned(), WORKSPACE_MANIFESTS.to_owned()].into(),
+            filegroups: [
+                "vendor".to_owned(),
+                "vendor-source".to_owned(),
+                WORKSPACE_MANIFESTS.to_owned(),
+            ]
+            .into(),
             exports,
             emitted: rules
                 .iter()
@@ -566,6 +575,7 @@ impl OwnedNames {
             ("export_file", Some(name)) => self.exports.contains(name),
             ("rust_filegroup", Some(name)) => name == crate::universe::STANDALONE_SRCS,
             ("alias", Some(name)) => name == crate::universe::STANDALONE_MANIFEST,
+            ("configured_alias", Some("vendor")) => true,
             ("configured_alias", Some(name)) => {
                 [
                 crate::wasm::MODULE_ALIAS,
@@ -1223,6 +1233,41 @@ fn splice_rules(
     Ok(spliced)
 }
 
+/// All consumers, including location macros and git subtargets, keep using
+/// :vendor. Preserve its short path as well as its providers. git_fetch
+/// strips the .git suffix when naming its work tree.
+fn configure_vendor(rules: &mut Vec<Rule>, platform: &str) {
+    for (index, rule) in rules.iter_mut().enumerate() {
+        let actual = match rule {
+            Rule::FileGroup(group) if group.name == "vendor" => {
+                group.name = "vendor-source".into();
+                group.out = Some("vendor".into());
+                ":vendor-source"
+            }
+            Rule::HttpArchive(archive) if archive.name == "vendor" => {
+                archive.name = "vendor-source".into();
+                archive.out = Some("vendor".into());
+                ":vendor-source"
+            }
+            Rule::GitFetch(fetch) if fetch.name == "vendor" => {
+                fetch.name = "vendor.git".into();
+                ":vendor.git"
+            }
+            _ => continue,
+        };
+        rules.insert(
+            index + 1,
+            Rule::ConfiguredAlias(crate::buck::ConfiguredAlias {
+                name: "vendor".into(),
+                actual: actual.into(),
+                platform: platform.into(),
+                visibility: Default::default(),
+            }),
+        );
+        break;
+    }
+}
+
 /// Check if a node represents a third-party dependency
 pub(super) fn is_third_party(node: &BuckalNode) -> bool {
     matches!(node.kind, NodeKind::ThirdParty)
@@ -1303,6 +1348,7 @@ mod tests {
             targets,
             source: None,
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         }
     }

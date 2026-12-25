@@ -215,6 +215,15 @@ impl BuckalContext {
         )
         .unwrap_or_exit_ctx("failed to resolve dependency graph");
 
+        let root_manifest = workspace_content
+            .parse::<toml::Table>()
+            .unwrap_or_exit_ctx("failed to read workspace package values");
+        for &idx in resolve.index_map.values() {
+            let node = &mut resolve.dag[idx];
+            node.manifest_inputs = crate::buckify::ManifestInputs::read(node, &root_manifest)
+                .unwrap_or_exit_ctx(format!("manifest inputs for {}", node.manifest_path));
+        }
+
         let mut host_platform_differences = None;
         let mut host_platform_difference_digests = None;
         if !repo_config.feature_platforms.is_empty() {
@@ -798,6 +807,7 @@ mod tests {
             targets: vec![],
             source: source.map(String::from),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         }
     }

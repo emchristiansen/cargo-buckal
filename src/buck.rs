@@ -231,6 +231,8 @@ pub struct CargoManifest {
     pub vendor: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_package: Option<String>,
 }
 
 #[derive(Serialize, Default, Debug, PartialEq, Clone)]
@@ -1515,10 +1517,12 @@ impl CargoManifest {
         let name = kwargs.get_str("name")?;
         let vendor = kwargs.get_str("vendor")?;
         let workspace = kwargs.get_str_opt("workspace");
+        let workspace_package = kwargs.get_str_opt("workspace_package");
         Ok(CargoManifest {
             name,
             vendor,
             workspace,
+            workspace_package,
         })
     }
 }
@@ -2040,6 +2044,7 @@ mod tests {
                 name: "manifest".to_string(),
                 vendor: ":vendor".to_string(),
                 workspace: None,
+                workspace_package: None,
             }),
             Rule::RustBinary(RustBinary {
                 name: "libra".to_string(),
@@ -2301,6 +2306,7 @@ mod tests {
                 name: "manifest".to_string(),
                 vendor: ":vendor".to_string(),
                 workspace: None,
+                workspace_package: None,
             }),
             Rule::RustLibrary(RustLibrary {
                 name: "aws-lc-rs".to_string(),
@@ -2418,6 +2424,7 @@ mod tests {
                 name: "manifest".to_string(),
                 vendor: ":vendor".to_string(),
                 workspace: None,
+                workspace_package: None,
             }),
             Rule::RustLibrary(RustLibrary {
                 name: "git-internal".to_string(),
@@ -2617,6 +2624,7 @@ mod tests {
             name: "example_manifest".to_string(),
             vendor: ":vendor".to_string(),
             workspace: Some("//:workspace".to_string()),
+            workspace_package: None,
         });
         let actual = rules
             .get(&rule_map_key(&expected))
