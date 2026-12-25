@@ -20,7 +20,7 @@ use crate::{
     platform::{buck_labels, lookup_platforms},
     platform_features::{PlatformAttrs, platform_list_mut, split_features},
     resolve::{BuckalDepKind, BuckalNode, BuckalTarget, NodeKind},
-    utils::{UnwrapOrExit, get_buck2_root, get_cfgs, get_target, get_vendor_path_relative},
+    utils::{UnwrapOrExit, get_buck2_root, get_vendor_path_relative},
 };
 
 use super::deps::{
@@ -393,9 +393,6 @@ pub(super) fn emit_buildscript_run(
             .insert(INCOMPATIBLE.to_owned());
     }
 
-    let host_target = get_target();
-    let host_cfgs = get_cfgs();
-
     // Set environment variables from dependencies that have the `links` manifest key.
     // See https://doc.rust-lang.org/cargo/reference/build-scripts.html#the-links-manifest-key
     for (dep, dep_node) in ctx.resolve.deps_of(&node.package_id) {
@@ -408,7 +405,7 @@ pub(super) fn emit_buildscript_run(
                     && dk
                         .target
                         .as_ref()
-                        .map(|platform| platform.matches(&host_target, &host_cfgs[..]))
+                        .map(|platform| node.manifest_inputs.host_matches[&platform.to_string()])
                         .unwrap_or(true)
             })
         {
@@ -515,6 +512,9 @@ pub(super) fn emit_git_fetch(node: &BuckalNode) -> GitFetch {
 pub(crate) struct ManifestInputs {
     git: Option<GitLayout>,
     pub(crate) workspace_package: Option<String>,
+    /// Results for the package's conditional build-script metadata edges.
+    /// Emission never needs to invoke the resolver's rustc.
+    pub(crate) host_matches: Map<String, bool>,
 }
 
 impl ManifestInputs {

@@ -2414,7 +2414,7 @@ mod tests {
             required_features: Vec::new(),
             test: true,
         };
-        let node = BuckalNode {
+        let mut node = BuckalNode {
             package_id: PackageId {
                 repr: format!(
                     "git+https://github.com/emchristiansen/rig?rev={rev}#rig-core@0.42.0"
@@ -2439,6 +2439,10 @@ mod tests {
             checksum: None,
         };
 
+        node.manifest_inputs =
+            crate::buckify::ManifestInputs::read(&node, &toml::Table::new()).unwrap();
+        // Emission runs after resolution, without access to Cargo's Git checkout.
+        dir.close().unwrap();
         let rules = buckify_dep_node(&node, &test_ctx());
 
         let git_fetch = rules

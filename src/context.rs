@@ -12,7 +12,7 @@ use crate::{
         EdgeRole, PLAIN_HOST_USE, host_resolutions_differing_by_platform, resolve_platform_features,
     },
     resolve::{BuckalNode, BuckalResolve, NodeKind},
-    utils::{UnwrapOrExit, get_buck2_root},
+    utils::{UnwrapOrExit, get_buck2_root, get_cfgs, get_target},
     wasm::{
         WASM_TRIPLE, declared_module_features, declares_tests, package_dir, resolve_modules,
         resolve_tests, test_env_declaration,
@@ -218,10 +218,26 @@ impl BuckalContext {
         let root_manifest = workspace_content
             .parse::<toml::Table>()
             .unwrap_or_exit_ctx("failed to read workspace package values");
+        let host = get_target();
+        let cfgs = get_cfgs();
         for &idx in resolve.index_map.values() {
-            let node = &mut resolve.dag[idx];
-            node.manifest_inputs = crate::buckify::ManifestInputs::read(node, &root_manifest)
+            let node = &resolve.dag[idx];
+            let mut inputs = crate::buckify::ManifestInputs::read(node, &root_manifest)
                 .unwrap_or_exit_ctx(format!("manifest inputs for {}", node.manifest_path));
+            if node
+                .targets
+                .iter()
+                .any(|target| target.kind.contains(&cargo_metadata::TargetKind::CustomBuild))
+            {
+                for (dep, _) in resolve.deps_of(&node.package_id) {
+                    for platform in dep.dep_kinds.iter().filter_map(|kind| kind.target.as_ref()) {
+                        inputs
+                            .host_matches
+                            .insert(platform.to_string(), platform.matches(&host, &cfgs));
+                    }
+                }
+            }
+            resolve.dag[idx].manifest_inputs = inputs;
         }
 
         let mut host_platform_differences = None;
