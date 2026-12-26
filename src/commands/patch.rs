@@ -308,6 +308,7 @@ mod tests {
                 }],
                 source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
                 links: None,
+                manifest_inputs: Default::default(),
                 checksum: None,
             };
             let pkg_id = node.package_id.clone();

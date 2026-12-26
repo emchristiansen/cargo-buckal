@@ -8,7 +8,7 @@ pub mod tables;
 mod windows;
 
 pub(crate) use actions::package_output_path;
-pub(crate) use emit::standalone_source_owners;
+pub(crate) use emit::{ManifestInputs, standalone_source_owners};
 pub(crate) use includes::{normalize, repository_path, unprovided_includes};
 pub(crate) use rules::{TestEnvDeclaration, test_env_declarations, validate_prepared_mapped_srcs};
 pub use rules::{

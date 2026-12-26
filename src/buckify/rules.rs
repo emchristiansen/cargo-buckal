@@ -202,7 +202,7 @@ fn buckify_dep_node_targets(node: &BuckalNode, ctx: &BuckalContext) -> Vec<Rule>
         }
     }
 
-    let cargo_manifest = emit_cargo_manifest(node, ctx);
+    let cargo_manifest = emit_cargo_manifest(node);
     buck_rules.push(Rule::CargoManifest(cargo_manifest));
 
     // A proc-macro only a native graph builds: its variants alone.
@@ -502,7 +502,7 @@ fn buckify_root_node_targets(
     let filegroup = emit_filegroup();
     buck_rules.push(Rule::FileGroup(filegroup));
 
-    let cargo_manifest = emit_cargo_manifest(node, ctx);
+    let cargo_manifest = emit_cargo_manifest(node);
     buck_rules.push(Rule::CargoManifest(cargo_manifest));
 
     // Cargo builds a binary that only the tests' resolution enables (or of a
@@ -2208,6 +2208,7 @@ mod tests {
             targets,
             source: None,
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         }
     }
@@ -2413,7 +2414,7 @@ mod tests {
             required_features: Vec::new(),
             test: true,
         };
-        let node = BuckalNode {
+        let mut node = BuckalNode {
             package_id: PackageId {
                 repr: format!(
                     "git+https://github.com/emchristiansen/rig?rev={rev}#rig-core@0.42.0"
@@ -2434,9 +2435,14 @@ mod tests {
                 "git+https://github.com/emchristiansen/rig?rev={rev}#{rev}"
             )),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         };
 
+        node.manifest_inputs =
+            crate::buckify::ManifestInputs::read(&node, &toml::Table::new()).unwrap();
+        // Emission runs after resolution, without access to Cargo's Git checkout.
+        dir.close().unwrap();
         let rules = buckify_dep_node(&node, &test_ctx());
 
         let git_fetch = rules
@@ -2515,6 +2521,7 @@ mod tests {
             ],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
             links: Some("openssl".to_owned()),
+            manifest_inputs: Default::default(),
             checksum: Some("0".repeat(64)),
         };
 
@@ -3237,6 +3244,7 @@ mod tests {
             }],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_owned()),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: Some("0".repeat(64)),
         }
     }

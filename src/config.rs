@@ -193,6 +193,9 @@ pub struct RepoConfig {
     /// is reserved: with this unset, generation removes such a filegroup.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub workspace_manifests: bool,
+    /// Configure immutable package sources once, independently of Rust target variants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vendor_platform: Option<String>,
     /// Features the tests are built with: with `feature_platforms`, the tests are
     /// resolved as `cargo test --workspace --features <these>` resolves them, apart
     /// from the ordinary (production) build, which is resolved exactly as `cargo
@@ -595,6 +598,7 @@ impl Default for RepoConfig {
             feature_platforms: Map::new(),
             skip_dev_dependency_cycles: false,
             workspace_manifests: false,
+            vendor_platform: None,
             test_features: Vec::new(),
             platforms: PlatformsConfig::default(),
             wasm: WasmConfig::default(),
