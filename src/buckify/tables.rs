@@ -736,6 +736,7 @@ mod tests {
             targets: vec![],
             source: None,
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         }
     }

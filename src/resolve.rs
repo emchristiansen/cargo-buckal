@@ -77,6 +77,7 @@ pub struct BuckalNode {
     pub links: Option<String>,
     /// Cargo.lock checksum for this package, if available.
     pub checksum: Option<String>,
+    pub(crate) manifest_inputs: crate::buckify::ManifestInputs,
 }
 
 /// Returns `true` if `kind` is a library-like target kind
@@ -182,6 +183,7 @@ impl BuckalResolve {
                 targets,
                 source: package.source.as_ref().map(|s| s.repr.clone()),
                 links: package.links.clone(),
+                manifest_inputs: Default::default(),
                 checksum: checksums_map.get(&checksum_key).cloned(),
             };
 
@@ -422,6 +424,9 @@ impl BuckalResolve {
         hasher.update(node.name.as_bytes());
         hasher.update(node.version.as_bytes());
         hasher.update(node.edition.to_string().as_bytes());
+        if let Some(package) = &node.manifest_inputs.workspace_package {
+            hasher.update(package.as_bytes());
+        }
 
         // 3. Features (sorted — cargo metadata doesn't guarantee order)
         let mut sorted_features = node.features.clone();
@@ -681,6 +686,7 @@ mod tests {
             targets: vec![],
             source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
             links: None,
+            manifest_inputs: Default::default(),
             checksum: None,
         }
     }
@@ -1417,6 +1423,7 @@ mod tests {
                 }],
                 source: None,
                 links: None,
+                manifest_inputs: Default::default(),
                 checksum: None,
             };
             let mut dag = Dag::<BuckalNode, BuckalDep, u32>::new();
@@ -1559,6 +1566,7 @@ mod tests {
                 }],
                 source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
                 links: None,
+                manifest_inputs: Default::default(),
                 checksum: Some("abc123".to_string()),
             };
             (node, Utf8PathBuf::from(format!("{}/project", cargo_home)))

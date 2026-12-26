@@ -328,9 +328,28 @@ impl PlannedContext {
             let idx = ctx.resolve.index_map[&original.package_id];
             let mut node = original.clone();
             node.package_id = normalize(&node.package_id);
-            node.manifest_path = relative_to(&node.manifest_path, project);
-            for target in &mut node.targets {
-                target.src_path = relative_to(&target.src_path, project);
+            if package.is_some_and(|owner| owner.package_id != original.package_id) {
+                // A dependency only supplies labels, never its own manifest action.
+                node.manifest_inputs = Default::default();
+            }
+            if package.is_some() && node.source.is_some() {
+                // Cargo's registry and Git checkout locations include the entire
+                // offline home. Emission needs only paths within this package.
+                let directory = original
+                    .manifest_path
+                    .parent()
+                    .context("package directory")?;
+                let vendor = crate::utils::get_vendor_path_relative(&original.package_id)?;
+                node.manifest_path = Utf8Path::new(&vendor).join("Cargo.toml");
+                for target in &mut node.targets {
+                    target.src_path =
+                        Utf8Path::new(&vendor).join(target.src_path.strip_prefix(directory)?);
+                }
+            } else {
+                node.manifest_path = relative_to(&node.manifest_path, project);
+                for target in &mut node.targets {
+                    target.src_path = relative_to(&target.src_path, project);
+                }
             }
             let mut resolution = serde_json::to_value(std::mem::take(&mut node.platform_features))?;
             map_package_ids(&mut resolution, &normalize);
