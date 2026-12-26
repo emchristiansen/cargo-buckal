@@ -224,13 +224,18 @@ impl BuckalContext {
             let node = &resolve.dag[idx];
             let mut inputs = crate::buckify::ManifestInputs::read(node, &root_manifest)
                 .unwrap_or_exit_ctx(format!("manifest inputs for {}", node.manifest_path));
-            if node
-                .targets
-                .iter()
-                .any(|target| target.kind.contains(&cargo_metadata::TargetKind::CustomBuild))
-            {
-                for (dep, _) in resolve.deps_of(&node.package_id) {
-                    for platform in dep.dep_kinds.iter().filter_map(|kind| kind.target.as_ref()) {
+            let has_build_script = node.targets.iter().any(|target| {
+                target
+                    .kind
+                    .contains(&cargo_metadata::TargetKind::CustomBuild)
+            });
+            for (dep, _) in resolve.deps_of(&node.package_id) {
+                for platform in dep.dep_kinds.iter().filter_map(|kind| kind.target.as_ref()) {
+                    inputs
+                        .target_matches
+                        .entry(platform.to_string())
+                        .or_insert_with(|| crate::platform::oses_from_platform(platform));
+                    if has_build_script {
                         inputs
                             .host_matches
                             .insert(platform.to_string(), platform.matches(&host, &cfgs));

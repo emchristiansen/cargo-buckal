@@ -515,6 +515,8 @@ pub(crate) struct ManifestInputs {
     /// Results for the package's conditional build-script metadata edges.
     /// Emission never needs to invoke the resolver's rustc.
     pub(crate) host_matches: Map<String, bool>,
+    /// OS fallback for edges without a per-platform Cargo resolution.
+    pub(crate) target_matches: Map<String, Set<crate::platform::Os>>,
 }
 
 impl ManifestInputs {

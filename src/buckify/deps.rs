@@ -7,7 +7,7 @@ use crate::{
     buckal_note, buckal_warn,
     buckify::actions::is_third_party,
     context::BuckalContext,
-    platform::{Os, oses_from_platform, platform_is_target_only},
+    platform::{Os, platform_is_target_only},
     platform_features::{EdgeRole, platform_dict_mut, platform_list_mut},
     resolve::{BuckalDep, BuckalNode, BuckalTarget, is_lib_like},
     utils::{get_buck2_root, get_vendor_path_relative},
@@ -411,7 +411,11 @@ pub(super) fn set_deps(
             match &dk.target {
                 None => unconditional = true,
                 Some(platform) => {
-                    let oses = oses_from_platform(platform);
+                    let oses = node
+                        .manifest_inputs
+                        .target_matches
+                        .get(&platform.to_string())
+                        .with_context(|| format!("missing target matches for {platform}"))?;
                     if oses.is_empty() {
                         if platform_is_target_only(platform) {
                             has_unsupported_platform = true;
